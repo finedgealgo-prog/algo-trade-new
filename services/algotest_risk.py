@@ -64,7 +64,10 @@ POSITIONS_POLL_SECONDS = 10.0
 # Position data older than this (AlgoTest unreachable) is too stale to act
 # on — skip evaluation rather than square off on a leg that may be gone.
 STALE_POSITIONS_SECONDS = 120.0
-MAX_SQUARE_OFF_ATTEMPTS = 3
+# 2 tries, then Telegram "failed — take action"
+MAX_SQUARE_OFF_ATTEMPTS = 2
+# consecutive failed AlgoTest position fetches before the Telegram alert
+MAX_FETCH_FAILURES = 2
 RETRY_SQUARE_OFF_SECONDS = 3.0
 # AlgoTest StrategyStatus values (Live, PendingLive, SquaredOff, Stopped, Error)
 TERMINAL_STATUSES = ("SquaredOff", "Stopped", "Error")
@@ -80,6 +83,11 @@ _cache: dict[tuple[str, str], dict] = {}     # (user_id, env) -> {"ts", "executi
 _fetch_locks: dict[tuple[str, str], asyncio.Lock] = {}
 _subscribed: set[str] = set()                # feed tokens already asked of DeltaFeed
 _brokers: dict[str, dict] = {}               # user_id -> {"ts", "by_id"}
+_outage_alerted: set[tuple[str, str]] = set()  # (user_id, env) already told "monitoring stopped"
+# After a failed AlgoTest fetch, wait this long before trying again (no
+# per-second hammering while AlgoTest / the session is down).
+FETCH_RETRY_SECONDS = 10.0
+_fetch_failures: dict[tuple[str, str], int] = {}  # consecutive failed fetches
 
 
 def _coll():
@@ -273,24 +281,35 @@ async def get_executions(user_id: str, environment: str, max_age: float = POSITI
     """Cached fetch shared by the UI and the loop, so an open page and the
     loop together still hit AlgoTest at most once per max_age per env."""
     ck = (user_id, environment)
+
+    def _usable(e: Optional[dict]) -> bool:
+        if not e:
+            return False
+        if e.get("error"):
+            # failed last time: back off instead of retrying every call
+            return time.monotonic() - e.get("attempt_ts", 0.0) < min(max_age, FETCH_RETRY_SECONDS)
+        return time.monotonic() - e["ts"] < max_age
+
     entry = _cache.get(ck)
-    if entry and time.monotonic() - entry["ts"] < max_age and not entry.get("error"):
+    if _usable(entry):
         return entry
     lock = _fetch_locks.setdefault(ck, asyncio.Lock())
     async with lock:
         entry = _cache.get(ck)
-        if entry and time.monotonic() - entry["ts"] < max_age and not entry.get("error"):
+        if _usable(entry):
             return entry
         try:
             executions = await algotest_client.fetch_executions(user_id, environment)
             entry = {"ts": time.monotonic(), "fetched_at": _now_iso(), "executions": executions, "error": ""}
+            _fetch_failures[ck] = 0
             _track_feed_tokens(user_id, environment, executions)
         except algotest_client.AlgoTestError as exc:
+            _fetch_failures[ck] = _fetch_failures.get(ck, 0) + 1
             prev = _cache.get(ck) or {}
             # keep the last good data (flagged with the error) — the loop's
             # staleness check decides whether it's still usable
             entry = {"ts": prev.get("ts", 0.0), "fetched_at": prev.get("fetched_at"), "executions": prev.get("executions", []),
-                     "error": str(exc), "status_code": exc.status_code}
+                     "error": str(exc), "status_code": exc.status_code, "attempt_ts": time.monotonic()}
         _cache[ck] = entry
         return entry
 
@@ -385,12 +404,64 @@ def _persist(rule: dict, fields: list[str]) -> None:
     _coll().update_one({"_id": rule["_id"]}, {"$set": {f: rule.get(f) for f in fields + ["updated_at"]}})
 
 
-def _notify(user_id: str, event_type: str, message: str) -> None:
+# Every AlgoTest alert goes to this account's Telegram (same user as the
+# Dhan TOTP login alerts), whichever app user armed the rule.
+ALGOTEST_NOTIFY_MOBILE = "7667662644"
+_ALERT_PREFIX = "[Algo Trade 2.0 · AlgoTest]"
+
+
+def _notify(event_type: str, lines: list[str], ref: str) -> None:
+    """Our own custom alert, same channel + format as Algo Trade 2.0's live
+    alerts (orders/live_executor.py _telegram_notify): notify_user_for with
+    category "algo", "[Algo Trade 2.0] …" headline, details on following
+    lines. ref goes in the dedup key (shown as trade_id=…) so two different
+    rules firing inside the notifier's 45s dedup window both get through."""
     try:
         from features.telegram_notifier import notify_user_for  # type: ignore
-        notify_user_for(user_id, event_type, message)
+        user_doc = get_mongo().raw["user_details"].find_one({"mobile": ALGOTEST_NOTIFY_MOBILE})
+        message = "\n".join([f"{_ALERT_PREFIX} {lines[0]}", *lines[1:]])
+        sent, _ = notify_user_for(user_doc or ALGOTEST_NOTIFY_MOBILE, event_type, message,
+                                  context={"trade_id": ref}, category="algo")
+        if not sent:
+            log.warning("[algotest risk] telegram not sent event=%s (notifications off / no chat)", event_type)
     except Exception:
         log.exception("[algotest risk] telegram notify failed")
+
+
+def _scope_line(rule: dict) -> str:
+    env = "Live" if rule["environment"] == "live" else "Forward test"
+    name = rule.get("name") or rule["target_id"]
+    return {
+        "all": f"Level: Overall — all brokers ({env})",
+        "broker": f"Level: Broker \"{name}\" ({env})",
+        "group": f"Level: Portfolio \"{name}\" ({env})",
+        "strategy": f"Level: Strategy \"{name}\" ({env})",
+    }[rule["scope"]]
+
+
+def _ref(rule: dict) -> str:
+    return f"{rule['environment']}:{rule['scope']}:{rule.get('name') or rule['target_id']}"
+
+
+def _hit_event(rule: dict, decision: RiskDecision, threshold: float) -> tuple[str, str]:
+    """(event_type, headline word) — SL / Target / Lock / Trail SL."""
+    cfg = build_broker_risk_config(rule["settings"])
+    if decision == RiskDecision.TARGET_HIT:
+        return "ALGOTEST_TARGET_HIT", "Target hit"
+    if decision == RiskDecision.TRAILING_HIT:
+        return "ALGOTEST_TRAIL_SL_HIT", "Trail SL hit"
+    if decision == RiskDecision.LOCK_HIT:
+        if cfg.trailing_mode == TrailingMode.LOCK_AND_TRAIL and threshold > cfg.lock_profit:
+            return "ALGOTEST_TRAIL_SL_HIT", "Trail SL hit (locked profit trailed)"
+        return "ALGOTEST_LOCK_HIT", "Lock profit hit"
+    # STOP_LOSS_HIT: tightened by OverallTrailSL = trail SL
+    if cfg.stop_loss_trail_every > 0 and abs(threshold) < cfg.stop_loss_amount:
+        return "ALGOTEST_TRAIL_SL_HIT", "Trail SL hit"
+    return "ALGOTEST_SL_HIT", "Stop loss hit"
+
+
+def _names(ids: list[str], names: dict[str, str]) -> str:
+    return ", ".join(names.get(i, i) for i in ids)
 
 
 # ── square off ─────────────────────────────────────────────────────────
@@ -440,13 +511,11 @@ def invalidate(user_id: str, environment: str) -> None:
     _cache.pop((user_id, environment), None)
 
 
-def _label(rule: dict) -> str:
-    scope_label = {"all": "ALL strategies", "broker": "broker", "group": "group", "strategy": "strategy"}[rule["scope"]]
-    env = "Live" if rule["environment"] == "live" else "Forward test"
-    return f"{scope_label} {rule.get('name') or rule['target_id']} ({env})".replace("ALL strategies ALL strategies", "ALL strategies")
-
-
-async def _square_off(rule: dict, open_ids: list[str], decision: RiskDecision, mtm: float, threshold: float) -> None:
+async def _square_off(rule: dict, open_views: list[dict], decision: RiskDecision, mtm: float, threshold: float) -> None:
+    open_ids = [v["id"] for v in open_views]
+    names = {v["id"]: v["name"] for v in open_views}
+    event, headline = _hit_event(rule, decision, threshold)
+    figures = f"MTM: ₹{mtm:,.2f} | Trigger: ₹{threshold:,.2f} | Peak: ₹{_f(rule.get('peak_pnl')):,.2f}"
     rule["status"] = "SQUARING"
     rule["square_off_attempts"] = int(rule.get("square_off_attempts") or 0) + 1
     rule["last_attempt_ts"] = time.monotonic()
@@ -461,6 +530,8 @@ async def _square_off(rule: dict, open_ids: list[str], decision: RiskDecision, m
         _risks.pop(rule["_id"], None)
         _persist(rule, ["status", "square_off_attempts", "hit"])
         log.info("[algotest risk] %s hit %s but all %d already squared off on AlgoTest — no call", rule["_id"], decision.value, len(already))
+        _notify(event, [f"{headline} — already squared off on AlgoTest, no action needed", _scope_line(rule), figures,
+                        f"Already squared off: {_names(already, names)}"], _ref(rule))
         return
 
     ok, failed = await square_off_many(rule["user_id"], still_open)
@@ -472,9 +543,14 @@ async def _square_off(rule: dict, open_ids: list[str], decision: RiskDecision, m
         if rule["square_off_attempts"] >= MAX_SQUARE_OFF_ATTEMPTS:
             rule["status"] = "FAILED"
             _risks.pop(rule["_id"], None)
-            _notify(rule["user_id"], "ALGOTEST_SQUARE_OFF_FAILED",
-                    f"⚠️ AlgoTest square-off FAILED for {_label(rule)} after {rule['square_off_attempts']} tries — "
-                    f"{decision.value} at MTM ₹{mtm:.2f}. {len(failed)} strategy(s) still open, square off manually! {err}")
+            _notify("ALGOTEST_SQUARE_OFF_FAILED", [
+                f"🚨 {headline} but square-off FAILED after {rule['square_off_attempts']} tries — positions STILL OPEN",
+                _scope_line(rule), figures,
+                f"Still open: {_names(list(failed), names)}",
+                *( [f"Squared off: {_names(ok, names)}"] if ok else [] ),
+                "ACTION NEEDED: square off manually on AlgoTest now!",
+                f"Error: {err[:300]}",
+            ], _ref(rule))
         else:
             rule["status"] = "ACTIVE"      # retried on a later tick (only what's still open)
         log.warning("[algotest risk] square-off partial/failed %s attempt=%s: %s", rule["_id"], rule["square_off_attempts"], err)
@@ -487,10 +563,12 @@ async def _square_off(rule: dict, open_ids: list[str], decision: RiskDecision, m
     _risks.pop(rule["_id"], None)
     _persist(rule, ["status", "square_off_attempts", "hit"])
     log.info("[algotest risk] %s hit %s mtm=%.2f threshold=%.2f -> squared off %s", rule["_id"], decision.value, mtm, threshold, ok)
-    _notify(rule["user_id"], "ALGOTEST_TRAIL_SL_HIT",
-            f"AlgoTest {_label(rule)}: {decision.value.replace('_', ' ')} at MTM ₹{mtm:.2f} "
-            f"(level ₹{threshold:.2f}) — squared off {len(ok)} strategy(s) via AlgoTest"
-            + (f", {len(already)} were already squared off." if already else "."))
+    _notify(event, [
+        f"{headline} — squared off on AlgoTest",
+        _scope_line(rule), figures,
+        f"Squared off: {_names(ok, names)}",
+        *( [f"Already squared off: {_names(already, names)}"] if already else [] ),
+    ], _ref(rule))
 
 
 async def _evaluate(rule: dict, views: list[dict]) -> None:
@@ -533,7 +611,7 @@ async def _evaluate(rule: dict, views: list[dict]) -> None:
         _persist(rule, ["peak_pnl", "current_floor", "trailing_activated", "last_mtm"])
 
     if result.decision != RiskDecision.NONE:
-        await _square_off(rule, [v["id"] for v in open_views], result.decision, mtm, result.threshold)
+        await _square_off(rule, open_views, result.decision, mtm, result.threshold)
 
 
 async def _tick() -> None:
@@ -543,8 +621,27 @@ async def _tick() -> None:
             by_env.setdefault((rule["user_id"], rule["environment"]), []).append(rule)
     for (user_id, env), rules in by_env.items():
         entry = await get_executions(user_id, env)
-        if not entry.get("ts") or time.monotonic() - entry["ts"] > STALE_POSITIONS_SECONDS:
+        env_label = "Live" if env == "live" else "Forward test"
+        # AlgoTest unreachable / session dead (auto re-login included): after
+        # MAX_FETCH_FAILURES consecutive failures tell the user once, loudly
+        if (entry.get("error") and _fetch_failures.get((user_id, env), 0) >= MAX_FETCH_FAILURES
+                and (user_id, env) not in _outage_alerted):
+            _outage_alerted.add((user_id, env))
+            log.error("[algotest risk] positions fetch failing %s/%s: %s", user_id, env, entry["error"])
+            _notify("ALGOTEST_MONITOR_DOWN", [
+                f"⚠️ {env_label}: AlgoTest positions fetch FAILED {_fetch_failures[(user_id, env)]} times in a row",
+                f"SL / Trail SL for {len(rules)} armed rule(s) "
+                f"{'is PAUSED' if not entry.get('ts') else f'pauses in ~{int(STALE_POSITIONS_SECONDS)}s'}",
+                "ACTION NEEDED: re-login on the AlgoTest Positions page and watch your open positions on AlgoTest directly.",
+                f"Error: {entry['error'][:200]}",
+            ], f"{env}:monitor")
+        stale = not entry.get("ts") or time.monotonic() - entry["ts"] > STALE_POSITIONS_SECONDS
+        if stale:
             continue
+        if not entry.get("error") and (user_id, env) in _outage_alerted:
+            _outage_alerted.discard((user_id, env))
+            _notify("ALGOTEST_MONITOR_UP", [f"✅ {env_label}: AlgoTest positions fetch OK again — SL / Trail SL monitoring resumed"],
+                    f"{env}:monitor")
         views = [execution_view(ex, env) for ex in entry["executions"]]
         for rule in rules:
             try:
