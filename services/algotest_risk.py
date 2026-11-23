@@ -55,6 +55,13 @@ from shared.market.ltp_cache import get_ltp_cache
 log = get_logger(__name__)
 
 COLLECTION = "algotest_trail_risk"
+# Latest AlgoTest positions per user+environment, with backend-computed MTM
+# — captured every POSITIONS_POLL_SECONDS for every logged-in AlgoTest user
+# whether or not a page is open; also seeds the cache after a restart.
+POSITIONS_COLLECTION = "algotest_positions"
+# rule live state (MTM / peak / lock) written to Mongo at least this often
+STATE_PERSIST_SECONDS = 5.0
+SESSIONS_REFRESH_SECONDS = 60.0
 SCOPES = ("all", "broker", "group", "strategy")
 BROKERS_CACHE_SECONDS = 600.0
 LOOP_SECONDS = 1.0
@@ -88,6 +95,9 @@ _outage_alerted: set[tuple[str, str]] = set()  # (user_id, env) already told "mo
 # per-second hammering while AlgoTest / the session is down).
 FETCH_RETRY_SECONDS = 10.0
 _fetch_failures: dict[tuple[str, str], int] = {}  # consecutive failed fetches
+_state_persisted_at: dict[str, float] = {}        # rule key -> monotonic ts
+_snapshot_saved_at: dict[tuple[str, str], float] = {}
+_sessions: dict = {"ts": 0.0, "users": []}
 
 
 def _coll():
@@ -314,6 +324,84 @@ async def get_executions(user_id: str, environment: str, max_age: float = POSITI
         return entry
 
 
+def _positions_coll():
+    return get_mongo().raw[POSITIONS_COLLECTION]
+
+
+def seed_cache_from_db() -> int:
+    """After a restart: last stored AlgoTest positions per user+env go back
+    into the cache (marked stale, ts=0) so pages show data immediately and
+    the loop refetches before acting on it."""
+    n = 0
+    for doc in _positions_coll().find({}, {"user_id": 1, "environment": 1, "executions": 1, "fetched_at": 1}):
+        ck = (doc.get("user_id"), doc.get("environment"))
+        if ck[0] and ck[1] and ck not in _cache:
+            _cache[ck] = {"ts": 0.0, "fetched_at": doc.get("fetched_at"), "executions": doc.get("executions") or [],
+                          "error": "", "attempt_ts": 0.0}
+            n += 1
+    return n
+
+
+def _save_snapshot(user_id: str, environment: str, entry: dict, views: list[dict]) -> None:
+    _positions_coll().replace_one({"_id": f"{user_id}:{environment}"}, {
+        "_id": f"{user_id}:{environment}",
+        "user_id": user_id,
+        "environment": environment,
+        "fetched_at": entry.get("fetched_at"),       # when AlgoTest was last read
+        "computed_at": _now_iso(),                   # when MTM below was computed
+        "total_mtm": round(sum(v["mtm"] for v in views), 2),
+        "open_positions": sum(1 for v in views if v["is_open"]),
+        "executions": entry.get("executions") or [],  # raw AlgoTest docs
+        "views": views,                              # backend-computed per strategy/leg MTM
+        "last_error": entry.get("error", ""),
+    }, upsert=True)
+
+
+def _session_users() -> list[str]:
+    """Users with an AlgoTest session (cookies or saved login) — polled even
+    with no armed rule and no page open."""
+    if time.monotonic() - _sessions["ts"] > SESSIONS_REFRESH_SECONDS:
+        try:
+            docs = algotest_client.get_mongo().raw[algotest_client.COLLECTION].find(
+                {"$or": [{"cookies": {"$exists": True, "$ne": ""}}, {"password": {"$exists": True, "$ne": ""}}]}, {"_id": 1})
+            _sessions["users"] = [str(d["_id"]) for d in docs]
+        except Exception:
+            log.exception("[algotest risk] session list failed")
+        _sessions["ts"] = time.monotonic()
+    return _sessions["users"]
+
+
+def compute_lock_state(rule: dict, mtm: float) -> Optional[dict]:
+    """Live lock/trail state of an armed rule (not its config), same step
+    maths as risk/evaluator.py — stored on the rule so every viewer shows
+    the same thing:
+      locked   : profit locked now (floor) + next trail step
+      waiting  : lock not reached yet, progress towards the lock point
+      trail-sl : (Trail SL without lock) the stop loss as currently trailed"""
+    st = rule.get("settings") or {}
+    lock = st.get("LockAndTrail") or {}
+    trail = st.get("OverallTrailSL") or {}
+    every, by = _f(trail.get("InstrumentMove")), _f(trail.get("StopLossMove"))
+    peak = _f(rule.get("peak_pnl"))
+    if _f(lock.get("InstrumentMove")) > 0:
+        activation = _f(lock.get("InstrumentMove"))
+        if rule.get("trailing_activated"):
+            out = {"kind": "locked", "amount": round(_f(rule.get("current_floor")), 2), "peak": round(peak, 2)}
+            if every > 0 and by > 0:
+                steps = int(max(0.0, peak - activation) // every)
+                out["next_at"] = round(activation + (steps + 1) * every, 2)
+                out["next_value"] = round(_f(rule.get("current_floor")) + by, 2)
+            return out
+        return {"kind": "waiting", "amount": round(activation, 2), "peak": round(peak, 2),
+                "progress_pct": round(max(0.0, min(100.0, mtm / activation * 100)), 1) if activation else 0.0}
+    sl = _f(st.get("StopLoss"))
+    if every > 0 and sl > 0:
+        cur = sl - int(max(0.0, peak) // every) * by
+        return {"kind": "trail-sl", "amount": round(-cur, 2), "peak": round(peak, 2),
+                "next_at": round((int(max(0.0, peak) // every) + 1) * every, 2), "next_value": round(-(cur - by), 2)}
+    return None
+
+
 def _in_scope(view: dict, scope: str, target_id: str) -> bool:
     if scope == "all":
         return True
@@ -330,7 +418,14 @@ def _public(rule: dict) -> dict:
     return {k: v for k, v in rule.items() if k not in ("_id", "last_attempt_ts")} | {"key": rule["_id"]}
 
 
+
 def load_active() -> int:
+    try:
+        seeded = seed_cache_from_db()
+        if seeded:
+            log.info("[algotest risk] seeded %d position snapshot(s) from Mongo", seeded)
+    except Exception:
+        log.exception("[algotest risk] snapshot seed failed")
     _risks.clear()
     for doc in _coll().find({"status": {"$in": ["ACTIVE", "SQUARING"]}, "scope": {"$in": list(SCOPES)}}):
         if doc.get("status") == "SQUARING":
@@ -607,8 +702,12 @@ async def _evaluate(rule: dict, views: list[dict]) -> None:
     rule["trailing_activated"] = result.trailing_activated
     rule["last_mtm"] = mtm
     rule["last_eval_at"] = _now_iso()
-    if changed:
-        _persist(rule, ["peak_pnl", "current_floor", "trailing_activated", "last_mtm"])
+    rule["lock_state"] = compute_lock_state(rule, mtm)
+    # DB is the source of truth for every viewer: write on any change and
+    # at least every STATE_PERSIST_SECONDS (live MTM / progress)
+    if changed or time.monotonic() - _state_persisted_at.get(rule["_id"], 0.0) >= STATE_PERSIST_SECONDS:
+        _state_persisted_at[rule["_id"]] = time.monotonic()
+        _persist(rule, ["peak_pnl", "current_floor", "trailing_activated", "last_mtm", "last_eval_at", "lock_state"])
 
     if result.decision != RiskDecision.NONE:
         await _square_off(rule, open_views, result.decision, mtm, result.threshold)
@@ -616,15 +715,20 @@ async def _evaluate(rule: dict, views: list[dict]) -> None:
 
 async def _tick() -> None:
     by_env: dict[tuple[str, str], list[dict]] = {}
+    for user_id in _session_users():
+        for env in algotest_client.ENVIRONMENTS:
+            by_env.setdefault((user_id, env), [])
     for rule in list(_risks.values()):
         if rule.get("status") == "ACTIVE":
             by_env.setdefault((rule["user_id"], rule["environment"]), []).append(rule)
     for (user_id, env), rules in by_env.items():
         entry = await get_executions(user_id, env)
+        if not rules and entry.get("error") and not entry.get("ts"):
+            continue
         env_label = "Live" if env == "live" else "Forward test"
         # AlgoTest unreachable / session dead (auto re-login included): after
         # MAX_FETCH_FAILURES consecutive failures tell the user once, loudly
-        if (entry.get("error") and _fetch_failures.get((user_id, env), 0) >= MAX_FETCH_FAILURES
+        if (rules and entry.get("error") and _fetch_failures.get((user_id, env), 0) >= MAX_FETCH_FAILURES
                 and (user_id, env) not in _outage_alerted):
             _outage_alerted.add((user_id, env))
             log.error("[algotest risk] positions fetch failing %s/%s: %s", user_id, env, entry["error"])
@@ -643,6 +747,12 @@ async def _tick() -> None:
             _notify("ALGOTEST_MONITOR_UP", [f"✅ {env_label}: AlgoTest positions fetch OK again — SL / Trail SL monitoring resumed"],
                     f"{env}:monitor")
         views = [execution_view(ex, env) for ex in entry["executions"]]
+        if time.monotonic() - _snapshot_saved_at.get((user_id, env), 0.0) >= POSITIONS_POLL_SECONDS:
+            _snapshot_saved_at[(user_id, env)] = time.monotonic()
+            try:
+                _save_snapshot(user_id, env, entry, views)
+            except Exception:
+                log.exception("[algotest risk] snapshot save failed %s/%s", user_id, env)
         for rule in rules:
             try:
                 await _evaluate(rule, views)
