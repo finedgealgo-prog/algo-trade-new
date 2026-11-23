@@ -324,6 +324,19 @@ async def get_executions(user_id: str, environment: str, max_age: float = POSITI
         return entry
 
 
+def risk_config(settings: dict):
+    """FastForward2's broker config builder, except Target stays live next to
+    Lock / Lock & Trail (the broker modal makes Target display-only once a
+    lock is set) — here profit reaching Target squares off, and before that
+    the locked floor protects the profit."""
+    cfg = build_broker_risk_config(settings)
+    target = _f(settings.get("Target"))
+    if target > 0:
+        cfg.target_enabled = True
+        cfg.target_amount = target
+    return cfg
+
+
 def _positions_coll():
     return get_mongo().raw[POSITIONS_COLLECTION]
 
@@ -451,7 +464,7 @@ def save_rule(user_id: str, environment: str, scope: str, target_id: str, name: 
         raise ValueError(f"scope must be one of {SCOPES}")
     if scope == "all":
         target_id = "all"
-    cfg = build_broker_risk_config(settings)
+    cfg = risk_config(settings)
     if not cfg.stop_loss_enabled and not cfg.target_enabled and cfg.trailing_mode == TrailingMode.NONE:
         raise ValueError("Set at least one of StopLoss / Target / LockAndTrail")
     key = rule_key(user_id, environment, scope, target_id)
@@ -540,7 +553,7 @@ def _ref(rule: dict) -> str:
 
 def _hit_event(rule: dict, decision: RiskDecision, threshold: float) -> tuple[str, str]:
     """(event_type, headline word) — SL / Target / Lock / Trail SL."""
-    cfg = build_broker_risk_config(rule["settings"])
+    cfg = risk_config(rule["settings"])
     if decision == RiskDecision.TARGET_HIT:
         return "ALGOTEST_TARGET_HIT", "Target hit"
     if decision == RiskDecision.TRAILING_HIT:
@@ -691,7 +704,7 @@ async def _evaluate(rule: dict, views: list[dict]) -> None:
     # realized (already-exited strategies/legs) + unrealized — same "day
     # MTM" FastForward2 shows for a group / the broker row
     mtm = round(sum(v["mtm"] for v in scoped), 2)
-    cfg = build_broker_risk_config(rule["settings"])
+    cfg = risk_config(rule["settings"])
     window = _peak_windows.setdefault(rule["_id"], PeakWindow())
     result = evaluate_risk(mtm, cfg, _f(rule.get("peak_pnl")), _f(rule.get("current_floor")),
                            bool(rule.get("trailing_activated")), peak_candidate=window.candidate(mtm))
