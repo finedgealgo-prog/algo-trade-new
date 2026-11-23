@@ -1,0 +1,565 @@
+"""
+services/algotest_risk.py
+─────────────────────────
+Our-side Target / StopLoss / Lock / Trail SL on AlgoTest strategies.
+
+Why: AlgoTest can't set a trailing SL at broker level for crypto, so we
+watch the AlgoTest positions ourselves and, when a rule hits, call
+AlgoTest's own square-off for every open strategy in the rule's scope.
+
+Scopes (same levels FastForward2 has):
+  - "all"      : every strategy in that environment  (Broker Settings, no broker selected)
+  - "broker"   : every strategy on one AlgoTest broker account
+                 (Broker Settings with that broker selected in the sidebar)
+  - "group"    : one AlgoTest portfolio group        (group row "Risk")
+  - "strategy" : one AlgoTest execution              (strategy row "Risk")
+
+Flow (loop every LOOP_SECONDS):
+  1. AlgoTest is polled ONLY for position data (entries/exits), at most
+     once per POSITIONS_POLL_SECONDS per user+environment — never per tick
+  2. live prices come from OUR tick socket (ltp_cache, fed by
+     algo.websocket); open-leg tokens are subscribed on Delta's feed and
+     pushed to the page over /algo/ws/update (api/live_broadcast.py), so
+     the page computes the same MTM client-side. AlgoTest's last_saw_price
+     only as a fallback until our first tick for a token arrives.
+     MTM in ₹, same math as FastForward2 (utils/deltaPnl.ts): crypto legs
+     = per-unit × qty × contract value (BTC 0.001 / ETH 0.01) × ₹85
+  3. risk.evaluator.evaluate_risk (same engine + same config shape as the
+     FastForward2 broker SL modal: StopLoss, Target, LockAndTrail,
+     OverallTrailSL) -> on hit: PUT /execution/v2/square-off/{id} for each
+     open execution in scope
+
+Rules persist in Mongo `algotest_trail_risk`,
+_id = "<user_id>:<environment>:<scope>:<target_id>".
+Status: ACTIVE -> SQUARING -> HIT  (FAILED after MAX_SQUARE_OFF_ATTEMPTS,
+CLOSED when everything in scope exited on AlgoTest's side, DISABLED by user).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+from typing import Optional
+
+from api import live_broadcast
+from risk.broker_risk import build_broker_risk_config
+from risk.evaluator import PeakWindow, evaluate_risk
+from risk.models import RiskDecision, TrailingMode
+from services import algotest_client
+from shared.db.mongo import get_mongo
+from shared.logging.logger import get_logger
+from shared.market.delta_instrument_cache import subscribe_tokens_background
+from shared.market.ltp_cache import get_ltp_cache
+
+log = get_logger(__name__)
+
+COLLECTION = "algotest_trail_risk"
+SCOPES = ("all", "broker", "group", "strategy")
+BROKERS_CACHE_SECONDS = 600.0
+LOOP_SECONDS = 1.0
+# AlgoTest positions API: polled every 10s (entries/exits/squared-off show
+# up within ~10s); prices come from our own socket, never from this.
+POSITIONS_POLL_SECONDS = 10.0
+# Position data older than this (AlgoTest unreachable) is too stale to act
+# on — skip evaluation rather than square off on a leg that may be gone.
+STALE_POSITIONS_SECONDS = 120.0
+MAX_SQUARE_OFF_ATTEMPTS = 3
+RETRY_SQUARE_OFF_SECONDS = 3.0
+# AlgoTest StrategyStatus values (Live, PendingLive, SquaredOff, Stopped, Error)
+TERMINAL_STATUSES = ("SquaredOff", "Stopped", "Error")
+
+# Delta Exchange India: fixed ₹85/$ and contract value per lot — same
+# constants as algo-admin utils/deltaPnl.ts (FastForward2).
+DELTA_USD_INR_RATE = 85.0
+DELTA_CONTRACT_VALUE = {"BTC": 0.001, "ETH": 0.01}
+
+_risks: dict[str, dict] = {}                 # key -> rule doc (in memory)
+_peak_windows: dict[str, PeakWindow] = {}
+_cache: dict[tuple[str, str], dict] = {}     # (user_id, env) -> {"ts", "executions", "error"}
+_fetch_locks: dict[tuple[str, str], asyncio.Lock] = {}
+_subscribed: set[str] = set()                # feed tokens already asked of DeltaFeed
+_brokers: dict[str, dict] = {}               # user_id -> {"ts", "by_id"}
+
+
+def _coll():
+    return get_mongo().raw[COLLECTION]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def rule_key(user_id: str, environment: str, scope: str, target_id: str) -> str:
+    return f"{user_id}:{environment}:{scope}:{target_id}"
+
+
+def _f(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _delta_underlying(ticker: str) -> str:
+    t = str(ticker or "").strip().upper()
+    if t.startswith("DELTA_"):
+        t = t[6:]
+    if t.endswith("USD"):
+        t = t[:-3]
+    return t if t in DELTA_CONTRACT_VALUE else ""
+
+
+# ── positions ──────────────────────────────────────────────────────────
+
+def feed_token(leg: dict, is_crypto: bool) -> str:
+    """The key our own tick socket / ltp_cache uses for this leg: Delta
+    contracts by symbol ("C-BTC-62600-231126"), NSE by bare security id
+    (AlgoTest's "NSE_51366" -> "51366")."""
+    if is_crypto:
+        return str(leg.get("symbol") or "")
+    token = str(leg.get("token") or "")
+    return token.split("_", 1)[1] if "_" in token else token
+
+
+def _feed_price(key: str) -> Optional[float]:
+    price = get_ltp_cache().get_ltp(key) if key else None
+    return float(price) if price else None
+
+
+def _leg_view(leg: dict, contract_value: float, inr_rate: float, is_crypto: bool, strategy_closed: bool = False) -> dict:
+    entry = leg.get("entry_trade") or {}
+    exit_ = leg.get("exit_trade") or {}
+    is_sell = "sell" in str(leg.get("position") or "").lower()
+    qty = _f(entry.get("quantity") or leg.get("quantity"))
+    entry_price = _f(entry.get("price")) if entry else None
+    exit_price = _f(exit_.get("price")) if exit_ else None
+    entered = bool(entry) and entry_price is not None
+    # AlgoTest marked the whole strategy squared off but this leg's exit
+    # trade isn't in yet: it is NOT open on our side; P&L marks at
+    # AlgoTest's last_saw_price until the real exit arrives.
+    exit_pending = entered and not exit_ and strategy_closed
+    is_open = entered and not exit_ and not strategy_closed
+    if exit_pending and leg.get("last_saw_price") is not None:
+        exit_price = _f(leg.get("last_saw_price"))
+
+    key = feed_token(leg, is_crypto)
+    ltp, source = None, ""
+    if is_open:
+        ltp = _feed_price(key)
+        source = "feed" if ltp is not None else ""
+        if ltp is None and leg.get("last_saw_price") is not None:
+            ltp, source = _f(leg.get("last_saw_price")), "algotest"
+
+    pnl_native = 0.0
+    mark = exit_price if (exit_ or exit_pending) else ltp
+    if entered and mark is not None:
+        per_unit = (entry_price - mark) if is_sell else (mark - entry_price)
+        pnl_native = per_unit * qty * contract_value
+
+    return {
+        "id": leg.get("id"),
+        "symbol": leg.get("symbol"),
+        "token": leg.get("token"),
+        "feed_token": key,
+        "option": leg.get("option"),
+        "strike": leg.get("strike"),
+        "expiry": leg.get("expiry_date"),
+        "side": "SELL" if is_sell else "BUY",
+        "quantity": qty,
+        "lot_size": leg.get("lot_size"),
+        "entry_price": entry_price,
+        "entry_time": entry.get("traded_timestamp") or entry.get("exchange_timestamp"),
+        "exit_price": exit_price,
+        "exit_time": exit_.get("traded_timestamp") or exit_.get("exchange_timestamp"),
+        "ltp": ltp,
+        "ltp_source": source,
+        "pnl": round(pnl_native * inr_rate, 2),
+        "pnl_usd": round(pnl_native, 4) if inr_rate != 1.0 else None,
+        "is_open": is_open,
+        "exit_pending": exit_pending,
+        "entered": entered,
+    }
+
+
+async def broker_names(user_id: str) -> dict[str, dict]:
+    """AlgoTest broker accounts by id (alias for display), cached 10 min.
+    Failure just means ids show instead of aliases — never fatal."""
+    cached = _brokers.get(user_id)
+    if cached and time.monotonic() - cached["ts"] < BROKERS_CACHE_SECONDS:
+        return cached["by_id"]
+    try:
+        rows = await algotest_client.fetch_brokers(user_id)
+        by_id = {b["id"]: b for b in rows}
+    except algotest_client.AlgoTestError as exc:
+        log.warning("[algotest risk] broker list failed: %s", exc)
+        by_id = (cached or {}).get("by_id", {})
+    _brokers[user_id] = {"ts": time.monotonic(), "by_id": by_id}
+    return by_id
+
+
+def execution_view(ex: dict, environment: str, brokers: Optional[dict[str, dict]] = None) -> dict:
+    ticker = ex.get("ticker") or (ex.get("config") or {}).get("Ticker") or ""
+    underlying = _delta_underlying(ticker)
+    contract_value = DELTA_CONTRACT_VALUE[underlying] if underlying else 1.0
+    inr_rate = DELTA_USD_INR_RATE if underlying else 1.0
+    status = str(ex.get("status") or "").replace("StrategyStatus.", "")
+    strategy_closed = status in TERMINAL_STATUSES or ex.get("active_on_server") is False
+    legs = [_leg_view(leg, contract_value, inr_rate, bool(underlying), strategy_closed) for leg in (ex.get("legs") or []) if isinstance(leg, dict)]
+    open_legs = [leg for leg in legs if leg["is_open"]]
+    priced = all(leg["ltp"] is not None for leg in open_legs)
+    portfolio = ex.get("portfolio") or {}
+    ex_id = str(ex.get("_id") or ex.get("id") or "")
+    broker_id = str(ex.get("broker") or "")
+    broker_type = str(ex.get("broker_type") or "").replace("Broker.", "")
+    if broker_type == "Dummy":
+        broker_name = "Forward Test"
+    else:
+        broker_name = ((brokers or {}).get(broker_id) or {}).get("name") or broker_type or broker_id
+    return {
+        "id": ex_id,
+        "name": ex.get("name") or "",
+        "ticker": ticker.replace("DELTA_", ""),
+        "is_crypto": bool(underlying),
+        "status": status,
+        "active_on_server": bool(ex.get("active_on_server")) and status not in TERMINAL_STATUSES,
+        "broker_type": broker_type,
+        "broker_id": broker_id,
+        "broker_name": broker_name,
+        "environment": environment,
+        "group_id": str(portfolio.get("group_id") or ex_id),
+        "group_name": portfolio.get("group_name") or ex.get("name") or "",
+        # AlgoTest timestamps are IST wall-clock, no zone marker
+        "entry_time": ex.get("entry_time"),
+        "exit_time": ex.get("exit_time"),
+        "legs": legs,
+        "open_legs": len(open_legs),
+        "is_open": bool(open_legs),
+        "fully_priced": priced,
+        # leg ₹ P&L = per-unit move × quantity × pnl_multiplier — lets the
+        # page recompute MTM from socket ticks with the backend's own math
+        "pnl_multiplier": contract_value * inr_rate,
+        "usd_multiplier": contract_value if underlying else None,
+        "mtm": round(sum(leg["pnl"] for leg in legs), 2),
+    }
+
+
+def _track_feed_tokens(user_id: str, environment: str, executions: list[dict]) -> None:
+    """Open legs' tokens -> /ws/update ltp_update filter, and subscribe any
+    new Delta contract on our feed so it actually ticks."""
+    tokens: set[str] = set()
+    crypto_new: list[str] = []
+    for ex in executions:
+        is_crypto = bool(_delta_underlying(ex.get("ticker") or (ex.get("config") or {}).get("Ticker") or ""))
+        if str(ex.get("status") or "").replace("StrategyStatus.", "") in TERMINAL_STATUSES or ex.get("active_on_server") is False:
+            continue
+        for leg in ex.get("legs") or []:
+            if not isinstance(leg, dict) or not leg.get("entry_trade") or leg.get("exit_trade"):
+                continue
+            key = feed_token(leg, is_crypto)
+            if not key:
+                continue
+            tokens.add(key)
+            if is_crypto and key not in _subscribed:
+                crypto_new.append(key)
+    live_broadcast.set_external_open_tokens(f"algotest:{user_id}:{environment}", tokens)
+    if crypto_new:
+        _subscribed.update(crypto_new)
+        subscribe_tokens_background(crypto_new)
+        log.info("[algotest risk] subscribed %d new Delta token(s) on our feed", len(crypto_new))
+
+
+async def get_executions(user_id: str, environment: str, max_age: float = POSITIONS_POLL_SECONDS) -> dict:
+    """Cached fetch shared by the UI and the loop, so an open page and the
+    loop together still hit AlgoTest at most once per max_age per env."""
+    ck = (user_id, environment)
+    entry = _cache.get(ck)
+    if entry and time.monotonic() - entry["ts"] < max_age and not entry.get("error"):
+        return entry
+    lock = _fetch_locks.setdefault(ck, asyncio.Lock())
+    async with lock:
+        entry = _cache.get(ck)
+        if entry and time.monotonic() - entry["ts"] < max_age and not entry.get("error"):
+            return entry
+        try:
+            executions = await algotest_client.fetch_executions(user_id, environment)
+            entry = {"ts": time.monotonic(), "fetched_at": _now_iso(), "executions": executions, "error": ""}
+            _track_feed_tokens(user_id, environment, executions)
+        except algotest_client.AlgoTestError as exc:
+            prev = _cache.get(ck) or {}
+            # keep the last good data (flagged with the error) — the loop's
+            # staleness check decides whether it's still usable
+            entry = {"ts": prev.get("ts", 0.0), "fetched_at": prev.get("fetched_at"), "executions": prev.get("executions", []),
+                     "error": str(exc), "status_code": exc.status_code}
+        _cache[ck] = entry
+        return entry
+
+
+def _in_scope(view: dict, scope: str, target_id: str) -> bool:
+    if scope == "all":
+        return True
+    if scope == "broker":
+        return view["broker_id"] == target_id
+    if scope == "group":
+        return view["group_id"] == target_id
+    return view["id"] == target_id
+
+
+# ── rules ──────────────────────────────────────────────────────────────
+
+def _public(rule: dict) -> dict:
+    return {k: v for k, v in rule.items() if k not in ("_id", "last_attempt_ts")} | {"key": rule["_id"]}
+
+
+def load_active() -> int:
+    _risks.clear()
+    for doc in _coll().find({"status": {"$in": ["ACTIVE", "SQUARING"]}, "scope": {"$in": list(SCOPES)}}):
+        if doc.get("status") == "SQUARING":
+            doc["status"] = "ACTIVE"     # restart mid-square-off: re-check, retry if still open
+        _risks[doc["_id"]] = doc
+    return len(_risks)
+
+
+def rules_for(user_id: str, environment: str) -> dict[str, dict]:
+    """{"<scope>:<target_id>": rule} — ACTIVE plus today's HIT/FAILED so the
+    page can show what fired."""
+    out: dict[str, dict] = {}
+    today = datetime.now(timezone.utc).date().isoformat()
+    for doc in _coll().find({"user_id": user_id, "environment": environment, "scope": {"$in": list(SCOPES)}}):
+        live = _risks.get(doc["_id"], doc)
+        if live.get("status") in ("ACTIVE", "SQUARING") or str(live.get("updated_at", ""))[:10] >= today:
+            out[f"{live['scope']}:{live['target_id']}"] = _public(live)
+    return out
+
+
+def save_rule(user_id: str, environment: str, scope: str, target_id: str, name: str, settings: dict) -> dict:
+    if scope not in SCOPES:
+        raise ValueError(f"scope must be one of {SCOPES}")
+    if scope == "all":
+        target_id = "all"
+    cfg = build_broker_risk_config(settings)
+    if not cfg.stop_loss_enabled and not cfg.target_enabled and cfg.trailing_mode == TrailingMode.NONE:
+        raise ValueError("Set at least one of StopLoss / Target / LockAndTrail")
+    key = rule_key(user_id, environment, scope, target_id)
+    existing = _risks.get(key) or _coll().find_one({"_id": key}) or {}
+    keep_state = existing.get("status") == "ACTIVE"
+    rule = {
+        "_id": key,
+        "user_id": user_id,
+        "environment": environment,
+        "scope": scope,
+        "target_id": target_id,
+        "name": name,
+        "settings": {k: settings.get(k) for k in ("StopLoss", "Target", "LockAndTrail", "OverallTrailSL")},
+        "status": "ACTIVE",
+        # editing an armed rule keeps its peak/floor (floor never moves back);
+        # re-arming a hit/disabled one starts fresh
+        "peak_pnl": existing.get("peak_pnl", 0.0) if keep_state else 0.0,
+        "current_floor": existing.get("current_floor", 0.0) if keep_state else 0.0,
+        "trailing_activated": existing.get("trailing_activated", False) if keep_state else False,
+        "last_mtm": existing.get("last_mtm") if keep_state else None,
+        "square_off_attempts": 0,
+        "last_error": "",
+        "hit": None,
+        "created_at": existing.get("created_at") or _now_iso(),
+        "updated_at": _now_iso(),
+    }
+    _coll().replace_one({"_id": key}, rule, upsert=True)
+    _risks[key] = rule
+    if not keep_state:
+        _peak_windows.pop(key, None)
+    return _public(rule)
+
+
+def disable_rule(user_id: str, environment: str, scope: str, target_id: str) -> Optional[dict]:
+    key = rule_key(user_id, environment, scope, "all" if scope == "all" else target_id)
+    _risks.pop(key, None)
+    _peak_windows.pop(key, None)
+    _coll().update_one({"_id": key, "user_id": user_id}, {"$set": {"status": "DISABLED", "updated_at": _now_iso()}})
+    doc = _coll().find_one({"_id": key})
+    return _public(doc) if doc else None
+
+
+def _persist(rule: dict, fields: list[str]) -> None:
+    rule["updated_at"] = _now_iso()
+    _coll().update_one({"_id": rule["_id"]}, {"$set": {f: rule.get(f) for f in fields + ["updated_at"]}})
+
+
+def _notify(user_id: str, event_type: str, message: str) -> None:
+    try:
+        from features.telegram_notifier import notify_user_for  # type: ignore
+        notify_user_for(user_id, event_type, message)
+    except Exception:
+        log.exception("[algotest risk] telegram notify failed")
+
+
+# ── square off ─────────────────────────────────────────────────────────
+
+async def square_off_many(user_id: str, execution_ids: list[str]) -> tuple[list[str], dict[str, str]]:
+    ok: list[str] = []
+    failed: dict[str, str] = {}
+    for ex_id in execution_ids:
+        try:
+            await algotest_client.square_off(user_id, ex_id)
+            ok.append(ex_id)
+        except algotest_client.AlgoTestError as exc:
+            failed[ex_id] = str(exc)
+    return ok, failed
+
+
+def _already_closed(view: Optional[dict], require_open_legs: bool) -> bool:
+    if view is None:                       # no longer listed by AlgoTest
+        return True
+    if view["status"] in TERMINAL_STATUSES or not view["active_on_server"]:
+        return True
+    return require_open_legs and not view["is_open"]
+
+
+async def filter_still_open(user_id: str, environment: str, execution_ids: list[str],
+                            require_open_legs: bool = True) -> tuple[list[str], list[str], bool]:
+    """Fresh AlgoTest positions fetch right before a square-off, so we never
+    fire square-off at a strategy AlgoTest already squared off (its own SL /
+    exit time / manual exit since our last 30s poll).
+    Returns (still_open, already_closed, checked). If the fresh fetch fails,
+    checked=False and everything is treated as still open — better an extra
+    square-off call than leaving a hit position running."""
+    entry = await get_executions(user_id, environment, max_age=0.0)
+    if entry.get("error"):
+        log.warning("[algotest risk] pre-square-off check failed, squaring off all %d: %s", len(execution_ids), entry["error"])
+        return list(execution_ids), [], False
+    views = {v["id"]: v for v in (execution_view(ex, environment) for ex in entry.get("executions", []))}
+    still, closed = [], []
+    for ex_id in execution_ids:
+        (closed if _already_closed(views.get(ex_id), require_open_legs) else still).append(ex_id)
+    if closed:
+        log.info("[algotest risk] already squared off on AlgoTest, skipping: %s", closed)
+    return still, closed, True
+
+
+def invalidate(user_id: str, environment: str) -> None:
+    _cache.pop((user_id, environment), None)
+
+
+def _label(rule: dict) -> str:
+    scope_label = {"all": "ALL strategies", "broker": "broker", "group": "group", "strategy": "strategy"}[rule["scope"]]
+    env = "Live" if rule["environment"] == "live" else "Forward test"
+    return f"{scope_label} {rule.get('name') or rule['target_id']} ({env})".replace("ALL strategies ALL strategies", "ALL strategies")
+
+
+async def _square_off(rule: dict, open_ids: list[str], decision: RiskDecision, mtm: float, threshold: float) -> None:
+    rule["status"] = "SQUARING"
+    rule["square_off_attempts"] = int(rule.get("square_off_attempts") or 0) + 1
+    rule["last_attempt_ts"] = time.monotonic()
+
+    still_open, already, _checked = await filter_still_open(rule["user_id"], rule["environment"], open_ids)
+    if not still_open:
+        # everything this rule covers was already squared off on AlgoTest's
+        # side — no API call needed
+        rule["status"] = "CLOSED"
+        rule["hit"] = {"decision": decision.value, "mtm": round(mtm, 2), "threshold": round(threshold, 2),
+                       "at": _now_iso(), "squared_off": [], "already_squared_off": already}
+        _risks.pop(rule["_id"], None)
+        _persist(rule, ["status", "square_off_attempts", "hit"])
+        log.info("[algotest risk] %s hit %s but all %d already squared off on AlgoTest — no call", rule["_id"], decision.value, len(already))
+        return
+
+    ok, failed = await square_off_many(rule["user_id"], still_open)
+    invalidate(rule["user_id"], rule["environment"])
+
+    if failed:
+        err = "; ".join(f"{k}: {v}" for k, v in failed.items())[:500]
+        rule["last_error"] = err
+        if rule["square_off_attempts"] >= MAX_SQUARE_OFF_ATTEMPTS:
+            rule["status"] = "FAILED"
+            _risks.pop(rule["_id"], None)
+            _notify(rule["user_id"], "ALGOTEST_SQUARE_OFF_FAILED",
+                    f"⚠️ AlgoTest square-off FAILED for {_label(rule)} after {rule['square_off_attempts']} tries — "
+                    f"{decision.value} at MTM ₹{mtm:.2f}. {len(failed)} strategy(s) still open, square off manually! {err}")
+        else:
+            rule["status"] = "ACTIVE"      # retried on a later tick (only what's still open)
+        log.warning("[algotest risk] square-off partial/failed %s attempt=%s: %s", rule["_id"], rule["square_off_attempts"], err)
+        _persist(rule, ["status", "square_off_attempts", "last_error"])
+        return
+
+    rule["status"] = "HIT"
+    rule["hit"] = {"decision": decision.value, "mtm": round(mtm, 2), "threshold": round(threshold, 2),
+                   "at": _now_iso(), "squared_off": ok, "already_squared_off": already}
+    _risks.pop(rule["_id"], None)
+    _persist(rule, ["status", "square_off_attempts", "hit"])
+    log.info("[algotest risk] %s hit %s mtm=%.2f threshold=%.2f -> squared off %s", rule["_id"], decision.value, mtm, threshold, ok)
+    _notify(rule["user_id"], "ALGOTEST_TRAIL_SL_HIT",
+            f"AlgoTest {_label(rule)}: {decision.value.replace('_', ' ')} at MTM ₹{mtm:.2f} "
+            f"(level ₹{threshold:.2f}) — squared off {len(ok)} strategy(s) via AlgoTest"
+            + (f", {len(already)} were already squared off." if already else "."))
+
+
+async def _evaluate(rule: dict, views: list[dict]) -> None:
+    if rule.get("status") != "ACTIVE":
+        return
+    if rule.get("square_off_attempts") and time.monotonic() - rule.get("last_attempt_ts", 0) < RETRY_SQUARE_OFF_SECONDS:
+        return
+    scoped = [v for v in views if _in_scope(v, rule["scope"], rule["target_id"])]
+    if not scoped:
+        return
+    open_views = [v for v in scoped if v["is_open"]]
+    if not open_views:
+        # Flat right now. All terminal = AlgoTest exited everything itself:
+        # nothing left to protect. Otherwise (Live, waiting for entry /
+        # re-entry) keep the rule armed.
+        if all(v["status"] in TERMINAL_STATUSES for v in scoped):
+            rule["status"] = "CLOSED"
+            rule["last_mtm"] = round(sum(v["mtm"] for v in scoped), 2)
+            _risks.pop(rule["_id"], None)
+            _persist(rule, ["status", "last_mtm"])
+        return
+    if not all(v["fully_priced"] for v in open_views):
+        return
+
+    # realized (already-exited strategies/legs) + unrealized — same "day
+    # MTM" FastForward2 shows for a group / the broker row
+    mtm = round(sum(v["mtm"] for v in scoped), 2)
+    cfg = build_broker_risk_config(rule["settings"])
+    window = _peak_windows.setdefault(rule["_id"], PeakWindow())
+    result = evaluate_risk(mtm, cfg, _f(rule.get("peak_pnl")), _f(rule.get("current_floor")),
+                           bool(rule.get("trailing_activated")), peak_candidate=window.candidate(mtm))
+    changed = (result.new_peak_pnl != rule.get("peak_pnl") or result.new_floor != rule.get("current_floor")
+               or result.trailing_activated != rule.get("trailing_activated"))
+    rule["peak_pnl"] = result.new_peak_pnl
+    rule["current_floor"] = result.new_floor
+    rule["trailing_activated"] = result.trailing_activated
+    rule["last_mtm"] = mtm
+    rule["last_eval_at"] = _now_iso()
+    if changed:
+        _persist(rule, ["peak_pnl", "current_floor", "trailing_activated", "last_mtm"])
+
+    if result.decision != RiskDecision.NONE:
+        await _square_off(rule, [v["id"] for v in open_views], result.decision, mtm, result.threshold)
+
+
+async def _tick() -> None:
+    by_env: dict[tuple[str, str], list[dict]] = {}
+    for rule in list(_risks.values()):
+        if rule.get("status") == "ACTIVE":
+            by_env.setdefault((rule["user_id"], rule["environment"]), []).append(rule)
+    for (user_id, env), rules in by_env.items():
+        entry = await get_executions(user_id, env)
+        if not entry.get("ts") or time.monotonic() - entry["ts"] > STALE_POSITIONS_SECONDS:
+            continue
+        views = [execution_view(ex, env) for ex in entry["executions"]]
+        for rule in rules:
+            try:
+                await _evaluate(rule, views)
+            except Exception:
+                log.exception("[algotest risk] evaluate failed %s", rule.get("_id"))
+
+
+async def risk_loop() -> None:
+    log.info("[algotest risk] loop started, %d armed rules", len(_risks))
+    while True:
+        try:
+            await _tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("[algotest risk] tick failed")
+        await asyncio.sleep(LOOP_SECONDS)

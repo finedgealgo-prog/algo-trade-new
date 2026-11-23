@@ -44,6 +44,19 @@ log = get_logger(__name__)
 # blocking tick processing on a Mongo round-trip.
 _legacy_open_tokens_cache: set[str] = set()
 
+# Open-position tokens held OUTSIDE algo-2_0's own strategies (AlgoTest
+# positions page — services/algotest_risk.py) that still need ltp_update
+# pushes on /ws/update. source -> tokens; _external_union is what the tick
+# path reads (one set lookup, rebuilt off-tick on each set call).
+_external_open_tokens: dict[str, set[str]] = {}
+_external_union: set[str] = set()
+
+
+def set_external_open_tokens(source: str, tokens: Iterable[str]) -> None:
+    global _external_union
+    _external_open_tokens[source] = {t for t in tokens if t}
+    _external_union = set().union(*_external_open_tokens.values()) if _external_open_tokens else set()
+
 
 _DELTA_UNDERLYINGS = {"BTCUSD", "ETHUSD"}
 _DELTA_OPTION_RE = re.compile(r"^[CP]-(BTC|ETH)-\d+-\d+$")
@@ -124,7 +137,7 @@ def open_token_ltp_items(router: TokenRouter) -> list[dict]:
     freshly connected `/ws/update` client gets before live ticks."""
     cache = get_ltp_cache()
     items = []
-    for token in set(router.token_to_legs) | _legacy_open_tokens_cache:
+    for token in set(router.token_to_legs) | _legacy_open_tokens_cache | _external_union:
         price = cache.get_ltp(token)
         if price:
             items.append({"token": token, "ltp": price})
@@ -148,7 +161,7 @@ async def broadcast_tick_update(router: TokenRouter, update: TickUpdate) -> None
     ltp_items = [
         {"token": token, "ltp": price}
         for token, price in update.changed_ltp.items()
-        if token in router.token_to_legs or token in _legacy_open_tokens_cache
+        if token in router.token_to_legs or token in _legacy_open_tokens_cache or token in _external_union
     ]
     if ltp_items:
         await update_hub.broadcast({"type": "ltp_update", "data": {"ltp": ltp_items}})
