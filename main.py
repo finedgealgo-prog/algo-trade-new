@@ -53,6 +53,7 @@ from api.routers import dhan_oauth as dhan_oauth_router
 from api.routers import kite_oauth as kite_oauth_router
 from api.routers import flattrade_oauth as flattrade_oauth_router
 from api.routers import crypto_straddle as crypto_straddle_router
+from api.routers import crypto_pnl as crypto_pnl_router
 from api.routers import straddle_alert as straddle_alert_router
 from api.routers import runtime_risk as runtime_risk_router
 from api.routers import auto_activation as auto_activation_router
@@ -97,6 +98,7 @@ app.include_router(dhan_oauth_router.router)
 app.include_router(kite_oauth_router.router)
 app.include_router(flattrade_oauth_router.router)
 app.include_router(crypto_straddle_router.router)
+app.include_router(crypto_pnl_router.router)
 app.include_router(straddle_alert_router.router)
 app.include_router(straddle_alert_router.monitor_router)
 app.include_router(runtime_risk_router.router)

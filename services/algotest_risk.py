@@ -62,6 +62,9 @@ POSITIONS_COLLECTION = "algotest_positions"
 # rule live state (MTM / peak / lock) written to Mongo at least this often
 STATE_PERSIST_SECONDS = 5.0
 SESSIONS_REFRESH_SECONDS = 60.0
+# Closed strategies the user archived on our page: hidden everywhere and
+# left out of every MTM (page totals, risk rules, snapshots).
+ARCHIVE_COLLECTION = "algotest_archived"
 SCOPES = ("all", "broker", "group", "strategy")
 BROKERS_CACHE_SECONDS = 600.0
 LOOP_SECONDS = 1.0
@@ -98,6 +101,7 @@ _fetch_failures: dict[tuple[str, str], int] = {}  # consecutive failed fetches
 _state_persisted_at: dict[str, float] = {}        # rule key -> monotonic ts
 _snapshot_saved_at: dict[tuple[str, str], float] = {}
 _sessions: dict = {"ts": 0.0, "users": []}
+_archived: dict[tuple[str, str], set[str]] = {}    # (user, env) -> execution ids
 
 
 def _coll():
@@ -335,6 +339,57 @@ def risk_config(settings: dict):
         cfg.target_enabled = True
         cfg.target_amount = target
     return cfg
+
+
+def _archive_coll():
+    return get_mongo().raw[ARCHIVE_COLLECTION]
+
+
+def archived_ids(user_id: str, environment: str) -> set[str]:
+    ck = (user_id, environment)
+    if ck not in _archived:
+        _archived[ck] = {d["execution_id"] for d in _archive_coll().find(
+            {"user_id": user_id, "environment": environment}, {"execution_id": 1})}
+    return _archived[ck]
+
+
+def without_archived(user_id: str, environment: str, views: list[dict]) -> list[dict]:
+    ids = archived_ids(user_id, environment)
+    return [v for v in views if v["id"] not in ids] if ids else views
+
+
+def archive(user_id: str, environment: str, views: list[dict], execution_ids: list[str]) -> tuple[list[str], list[str]]:
+    """Archive closed strategies only — anything still running on AlgoTest
+    (active, or with an open leg) is skipped. Returns (archived, skipped)."""
+    by_id = {v["id"]: v for v in views}
+    done, skipped = [], []
+    for ex_id in dict.fromkeys(execution_ids):
+        v = by_id.get(ex_id)
+        if v is not None and (v["active_on_server"] or v["is_open"]):
+            skipped.append(ex_id)
+            continue
+        _archive_coll().replace_one({"_id": f"{user_id}:{environment}:{ex_id}"}, {
+            "_id": f"{user_id}:{environment}:{ex_id}", "user_id": user_id, "environment": environment,
+            "execution_id": ex_id, "name": (v or {}).get("name", ""), "group_name": (v or {}).get("group_name", ""),
+            "broker_name": (v or {}).get("broker_name", ""), "mtm_at_archive": (v or {}).get("mtm"),
+            "archived_at": _now_iso(),
+        }, upsert=True)
+        done.append(ex_id)
+    _archived.pop((user_id, environment), None)
+    _snapshot_saved_at.pop((user_id, environment), None)   # rewrite snapshot without them
+    return done, skipped
+
+
+def unarchive(user_id: str, environment: str, execution_ids: list[str]) -> int:
+    r = _archive_coll().delete_many({"user_id": user_id, "environment": environment, "execution_id": {"$in": execution_ids}})
+    _archived.pop((user_id, environment), None)
+    _snapshot_saved_at.pop((user_id, environment), None)
+    return r.deleted_count
+
+
+def archived_list(user_id: str, environment: str) -> list[dict]:
+    return [{k: d.get(k) for k in ("execution_id", "name", "group_name", "broker_name", "mtm_at_archive", "archived_at")}
+            for d in _archive_coll().find({"user_id": user_id, "environment": environment}).sort("archived_at", -1).limit(500)]
 
 
 def _positions_coll():
@@ -759,7 +814,7 @@ async def _tick() -> None:
             _outage_alerted.discard((user_id, env))
             _notify("ALGOTEST_MONITOR_UP", [f"✅ {env_label}: AlgoTest positions fetch OK again — SL / Trail SL monitoring resumed"],
                     f"{env}:monitor")
-        views = [execution_view(ex, env) for ex in entry["executions"]]
+        views = without_archived(user_id, env, [execution_view(ex, env) for ex in entry["executions"]])
         if time.monotonic() - _snapshot_saved_at.get((user_id, env), 0.0) >= POSITIONS_POLL_SECONDS:
             _snapshot_saved_at[(user_id, env)] = time.monotonic()
             try:

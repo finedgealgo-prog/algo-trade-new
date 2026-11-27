@@ -64,6 +64,11 @@ class DisableRiskRequest(BaseModel):
     target_id: str = "all"
 
 
+class ArchiveRequest(BaseModel):
+    environment: Environment
+    execution_ids: list[str]
+
+
 class SquareOffRequest(BaseModel):
     environment: Environment
     scope: Scope
@@ -107,7 +112,9 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
     if entry.get("error") and not entry.get("executions"):
         raise HTTPException(status_code=entry.get("status_code", 502), detail=entry["error"])
     brokers = await algotest_risk.broker_names(uid)
-    executions = [algotest_risk.execution_view(ex, environment, brokers) for ex in entry.get("executions", [])]
+    all_views = [algotest_risk.execution_view(ex, environment, brokers) for ex in entry.get("executions", [])]
+    # archived (closed, hidden by the user) strategies: not listed, not in any MTM
+    executions = algotest_risk.without_archived(uid, environment, all_views)
     # sidebar cards: every broker account that has strategies here
     broker_cards: dict[str, dict] = {}
     for v in executions:
@@ -120,6 +127,7 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
         "error": entry.get("error", ""),
         "executions": executions,
         "total_mtm": round(sum(v["mtm"] for v in executions), 2),
+        "archived_count": len(algotest_risk.archived_ids(uid, environment)),
         # "<scope>:<target_id>" -> rule  (scope all -> "all:all")
         "risks": algotest_risk.rules_for(uid, environment),
     }
@@ -151,7 +159,8 @@ async def square_off(body: SquareOffRequest, user: dict = Depends(get_current_us
     entry = await algotest_risk.get_executions(uid, body.environment, max_age=algotest_risk.POSITIONS_POLL_SECONDS)
     if entry.get("error") and not entry.get("executions"):
         raise HTTPException(status_code=entry.get("status_code", 502), detail=entry["error"])
-    views = [algotest_risk.execution_view(ex, body.environment) for ex in entry.get("executions", [])]
+    views = algotest_risk.without_archived(uid, body.environment,
+                                           [algotest_risk.execution_view(ex, body.environment) for ex in entry.get("executions", [])])
     if body.scope == "all":
         targets = [v for v in views if v["active_on_server"]]
     elif body.scope == "broker":
@@ -177,3 +186,25 @@ async def square_off(body: SquareOffRequest, user: dict = Depends(get_current_us
     if failed and not ok:
         raise HTTPException(status_code=502, detail="; ".join(failed.values())[:400])
     return {"ok": not failed, "squared_off": ok, "already_squared_off": already, "checked": checked, "failed": failed}
+
+
+@router.post("/archive")
+async def archive(body: ArchiveRequest, user: dict = Depends(get_current_user)) -> dict:
+    """Archive closed strategies (one, or a whole closed group): hidden from
+    the page and excluded from every MTM from then on. Running ones are
+    skipped and returned in skipped_running."""
+    uid = _uid(user)
+    entry = await algotest_risk.get_executions(uid, body.environment, max_age=algotest_risk.POSITIONS_POLL_SECONDS)
+    views = [algotest_risk.execution_view(ex, body.environment) for ex in entry.get("executions", [])]
+    done, skipped = algotest_risk.archive(uid, body.environment, views, body.execution_ids)
+    return {"archived": done, "skipped_running": skipped}
+
+
+@router.post("/unarchive")
+def unarchive(body: ArchiveRequest, user: dict = Depends(get_current_user)) -> dict:
+    return {"restored": algotest_risk.unarchive(_uid(user), body.environment, body.execution_ids)}
+
+
+@router.get("/archived")
+def archived(environment: Environment = "live", user: dict = Depends(get_current_user)) -> dict:
+    return {"archived": algotest_risk.archived_list(_uid(user), environment)}
