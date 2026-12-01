@@ -149,6 +149,15 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
     if _is_investor(user):
         broker_id = str(user.get("algotest_broker_id") or "")
         executions = [v for v in executions if v["broker_id"] == broker_id]
+        # investors never see our strategy names: "Strategy 1", "Strategy 2", … numbered in a
+        # stable order (AlgoTest execution id = creation order), so a number keeps meaning the
+        # same strategy while the page re-sorts open / closed rows. A strategy outside any
+        # portfolio uses its own name as group_name — masked the same way.
+        for n, v in enumerate(sorted(executions, key=lambda v: v["id"]), 1):
+            masked = f"Strategy {n}"
+            if v["group_name"] == v["name"]:
+                v["group_name"] = masked
+            v["name"] = masked
         sids = {v["id"] for v in executions}
         gids = {v["group_id"] for v in executions}
         risks = {k: r for k, r in risks.items()

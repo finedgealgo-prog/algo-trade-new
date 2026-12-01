@@ -39,8 +39,9 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from shared.auth.dependency import get_current_user
-from shared.auth.service import USERS_COLLECTION, hash_password, normalize_mobile
+from fastapi import Header
+
+from shared.auth.service import USERS_COLLECTION, decode_access_token, get_user_by_id, hash_password, normalize_mobile
 import asyncio
 
 import requests
@@ -54,7 +55,20 @@ router = APIRouter(prefix="/algo/investors", tags=["investors"])
 ACCOUNTS_COLLECTION = "crypto_pnl_accounts"
 
 
-def _require_subadmin(user: dict = Depends(get_current_user)) -> dict:
+def _verified_user(authorization: Optional[str] = Header(None)) -> dict:
+    """Always checks the JWT signature — unlike get_current_user, which trusts an unverified
+    token when AUTH_ENFORCEMENT_ENABLED is off. These endpoints hand out investor logins and
+    Delta API secrets, so a forged token must never get through, whatever that flag says."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+    claims = decode_access_token(authorization.split(" ", 1)[1].strip())
+    user = get_user_by_id(get_mongo(), str(claims.get("sub") or ""))
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+
+def _require_subadmin(user: dict = Depends(_verified_user)) -> dict:
     if str(user.get("role") or "") != "subadmin" and not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="Only a sub-admin can manage investors")
     if not user.get("_id"):
