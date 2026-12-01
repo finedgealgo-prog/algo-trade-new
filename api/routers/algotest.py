@@ -7,6 +7,7 @@ AlgoTest Positions page (algo-admin AlgoTestPositions.tsx, FastForward2-style):
     AlgoTest portfolio group, with live ₹ MTM
   - our-side Target / SL / Lock / Trail SL at overall / group / strategy
     level, squared off via AlgoTest when hit (services/algotest_risk.py)
+  - investor logins: read-only, their sub-admin's session, one broker (_owner_uid)
 """
 
 from __future__ import annotations
@@ -30,6 +31,30 @@ def _uid(user: dict) -> str:
     if not uid:
         raise HTTPException(status_code=401, detail="login required")
     return uid
+
+
+# ── investors (role=investor, see routers/investors.py): read-only, one broker ──
+# An investor has no AlgoTest login of their own: they read the sub-admin who created
+# them (created_by), see only the AlgoTest broker account linked to them
+# (algotest_broker_id), and every action endpoint refuses them.
+def _is_investor(user: dict) -> bool:
+    return str(user.get("role") or "") == "investor"
+
+
+def _owner_uid(user: dict) -> str:
+    """Whose AlgoTest session to read: an investor reads their sub-admin's."""
+    if _is_investor(user):
+        owner = str(user.get("created_by") or "")
+        if not owner or not str(user.get("algotest_broker_id") or ""):
+            raise HTTPException(status_code=403, detail="No AlgoTest account is linked to this login yet")
+        return owner
+    return _uid(user)
+
+
+def _no_investor(user: dict = Depends(get_current_user)) -> dict:
+    if _is_investor(user):
+        raise HTTPException(status_code=403, detail="Investor logins have read-only access to positions")
+    return user
 
 
 def _raise(exc: algotest_client.AlgoTestError):
@@ -77,11 +102,15 @@ class SquareOffRequest(BaseModel):
 
 @router.get("/session")
 def session(user: dict = Depends(get_current_user)) -> dict:
-    return algotest_client.session_status(_uid(user))
+    status = algotest_client.session_status(_owner_uid(user))
+    if _is_investor(user):
+        # the sub-admin's AlgoTest phone isn't the investor's business
+        status = {**status, "phone": "", "has_credentials": bool(status.get("has_credentials")), "read_only": True}
+    return status
 
 
 @router.post("/login")
-async def login(body: LoginRequest, user: dict = Depends(get_current_user)) -> dict:
+async def login(body: LoginRequest, user: dict = Depends(_no_investor)) -> dict:
     try:
         return await algotest_client.login(_uid(user), body.phone, body.password, body.save_credentials)
     except algotest_client.AlgoTestError as exc:
@@ -89,7 +118,7 @@ async def login(body: LoginRequest, user: dict = Depends(get_current_user)) -> d
 
 
 @router.post("/session/manual")
-def manual_session(body: ManualSessionRequest, user: dict = Depends(get_current_user)) -> dict:
+def manual_session(body: ManualSessionRequest, user: dict = Depends(_no_investor)) -> dict:
     try:
         return algotest_client.save_manual_session(_uid(user), body.cookie, body.csrf)
     except algotest_client.AlgoTestError as exc:
@@ -97,7 +126,7 @@ def manual_session(body: ManualSessionRequest, user: dict = Depends(get_current_
 
 
 @router.post("/logout")
-def logout(forget_credentials: bool = False, user: dict = Depends(get_current_user)) -> dict:
+def logout(forget_credentials: bool = False, user: dict = Depends(_no_investor)) -> dict:
     return algotest_client.logout(_uid(user), forget_credentials)
 
 
@@ -107,7 +136,7 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
     ~10s (the page polls every 10s; the risk loop shares the same cache) —
     live prices come from /algo/ws/update, not from here.
     refresh=true (Refresh button) re-fetches if the cache is >2s old."""
-    uid = _uid(user)
+    uid = _owner_uid(user)
     entry = await algotest_risk.get_executions(uid, environment, max_age=2.0 if refresh else algotest_risk.POSITIONS_POLL_SECONDS - 1.0)
     if entry.get("error") and not entry.get("executions"):
         raise HTTPException(status_code=entry.get("status_code", 502), detail=entry["error"])
@@ -115,6 +144,16 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
     all_views = [algotest_risk.execution_view(ex, environment, brokers) for ex in entry.get("executions", [])]
     # archived (closed, hidden by the user) strategies: not listed, not in any MTM
     executions = algotest_risk.without_archived(uid, environment, all_views)
+    risks = algotest_risk.rules_for(uid, environment)
+    archived_count = len(algotest_risk.archived_ids(uid, environment))
+    if _is_investor(user):
+        broker_id = str(user.get("algotest_broker_id") or "")
+        executions = [v for v in executions if v["broker_id"] == broker_id]
+        sids = {v["id"] for v in executions}
+        gids = {v["group_id"] for v in executions}
+        risks = {k: r for k, r in risks.items()
+                 if k == f"broker:{broker_id}" or (k.startswith("strategy:") and k[9:] in sids) or (k.startswith("group:") and k[6:] in gids)}
+        archived_count = 0
     # sidebar cards: every broker account that has strategies here
     broker_cards: dict[str, dict] = {}
     for v in executions:
@@ -127,14 +166,14 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
         "error": entry.get("error", ""),
         "executions": executions,
         "total_mtm": round(sum(v["mtm"] for v in executions), 2),
-        "archived_count": len(algotest_risk.archived_ids(uid, environment)),
+        "archived_count": archived_count,
         # "<scope>:<target_id>" -> rule  (scope all -> "all:all")
-        "risks": algotest_risk.rules_for(uid, environment),
+        "risks": risks,
     }
 
 
 @router.post("/risk/save")
-def risk_save(body: SaveRiskRequest, user: dict = Depends(get_current_user)) -> dict:
+def risk_save(body: SaveRiskRequest, user: dict = Depends(_no_investor)) -> dict:
     settings = body.model_dump(include={"StopLoss", "Target", "LockAndTrail", "OverallTrailSL"})
     try:
         return algotest_risk.save_rule(_uid(user), body.environment, body.scope, body.target_id, body.name, settings)
@@ -143,7 +182,7 @@ def risk_save(body: SaveRiskRequest, user: dict = Depends(get_current_user)) -> 
 
 
 @router.post("/risk/disable")
-def risk_disable(body: DisableRiskRequest, user: dict = Depends(get_current_user)) -> dict:
+def risk_disable(body: DisableRiskRequest, user: dict = Depends(_no_investor)) -> dict:
     doc = algotest_risk.disable_rule(_uid(user), body.environment, body.scope, body.target_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="no risk settings here")
@@ -151,7 +190,7 @@ def risk_disable(body: DisableRiskRequest, user: dict = Depends(get_current_user
 
 
 @router.post("/square-off")
-async def square_off(body: SquareOffRequest, user: dict = Depends(get_current_user)) -> dict:
+async def square_off(body: SquareOffRequest, user: dict = Depends(_no_investor)) -> dict:
     """Manual square off — one strategy, a whole group, every strategy on
     one broker account, or everything open in the environment (Overall
     Square Off)."""
@@ -189,7 +228,7 @@ async def square_off(body: SquareOffRequest, user: dict = Depends(get_current_us
 
 
 @router.post("/archive")
-async def archive(body: ArchiveRequest, user: dict = Depends(get_current_user)) -> dict:
+async def archive(body: ArchiveRequest, user: dict = Depends(_no_investor)) -> dict:
     """Archive closed strategies (one, or a whole closed group): hidden from
     the page and excluded from every MTM from then on. Running ones are
     skipped and returned in skipped_running."""
@@ -201,10 +240,10 @@ async def archive(body: ArchiveRequest, user: dict = Depends(get_current_user)) 
 
 
 @router.post("/unarchive")
-def unarchive(body: ArchiveRequest, user: dict = Depends(get_current_user)) -> dict:
+def unarchive(body: ArchiveRequest, user: dict = Depends(_no_investor)) -> dict:
     return {"restored": algotest_risk.unarchive(_uid(user), body.environment, body.execution_ids)}
 
 
 @router.get("/archived")
-def archived(environment: Environment = "live", user: dict = Depends(get_current_user)) -> dict:
+def archived(environment: Environment = "live", user: dict = Depends(_no_investor)) -> dict:
     return {"archived": algotest_risk.archived_list(_uid(user), environment)}

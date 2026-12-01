@@ -6,6 +6,10 @@ Crypto → PnL Analysis page (CryptoPnlAnalysis.tsx, the crypto "truePnL" report
 
   GET /crypto/pnl-accounts                       → [{id, name, ready}] (no secrets)
   GET /crypto/pnl-history?account_id=<id>&tz=utc|ist[&refresh=true]
+  GET /crypto/pnl-positions?account_id=<id>      → live open positions (Positions page)
+
+Investors (role=investor) only ever see their one assigned account — any other
+account_id is refused (403); see _accounts_for.
 
 Accounts live in Mongo `crypto_pnl_accounts` ({name, api_key, api_secret,
 enabled, sort_order}); the page's dropdown picks one. Without account_id the
@@ -24,12 +28,18 @@ Any logged-in user can view it (not admin-only).
 from __future__ import annotations
 
 import asyncio
+
+import requests
 from datetime import datetime, timedelta, timezone
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from features.delta_exchange_client import (
+    DELTA_CONTRACT_VALUE,
+    DELTA_REST_BASE,
+    _parse_option_symbol,
+    _signed_headers,
     build_delta_pnl_history,
     fetch_delta_order_history,
     fetch_delta_wallet_transactions,
@@ -50,10 +60,32 @@ def _enabled_accounts(db) -> list[dict]:
     return list(db[ACCOUNTS_COLLECTION].find({"enabled": True}).sort([("sort_order", 1), ("name", 1)]))
 
 
+def _accounts_for(db, user: dict) -> list[dict]:
+    """Accounts this user may see. An investor (role=investor, created on the
+    Investors page) gets only the one account assigned to them; everyone else
+    keeps seeing every enabled account, as before."""
+    accounts = _enabled_accounts(db)
+    if str(user.get("role") or "") == "investor":
+        assigned = str(user.get("pnl_account_id") or "")
+        return [a for a in accounts if str(a["_id"]) == assigned]
+    return accounts
+
+
+def _pick_account(accounts: list[dict], account_id: str) -> dict:
+    if account_id:
+        account = next((a for a in accounts if str(a["_id"]) == account_id), None) if ObjectId.is_valid(account_id) else None
+        if not account:
+            raise HTTPException(status_code=403, detail="This account isn't available to you")
+        return account
+    if accounts:
+        return accounts[0]
+    raise HTTPException(status_code=404, detail="No Delta account is available for this login")
+
+
 @router.get("/pnl-accounts")
 async def crypto_pnl_accounts(user: dict = Depends(get_current_user)) -> dict:
     """Names for the page's account dropdown — never returns keys/secrets."""
-    accounts = _enabled_accounts(get_mongo().raw)
+    accounts = _accounts_for(get_mongo().raw, user)
     return {
         "status": "success",
         "accounts": [
@@ -72,15 +104,7 @@ async def crypto_pnl_history(
 ) -> dict:
     db = get_mongo().raw
     rate = get_usd_inr_rate(db)
-    accounts = _enabled_accounts(db)
-    if account_id:
-        account = next((a for a in accounts if str(a["_id"]) == account_id), None) if ObjectId.is_valid(account_id) else None
-        if not account:
-            raise HTTPException(status_code=404, detail="Unknown account")
-    elif accounts:
-        account = accounts[0]
-    else:
-        raise HTTPException(status_code=404, detail="No Delta accounts configured (crypto_pnl_accounts is empty)")
+    account = _pick_account(_accounts_for(db, user), account_id)
     if not account.get("api_key") or not account.get("api_secret"):
         raise HTTPException(status_code=400, detail=f"{account.get('name')}: API key/secret not set yet in crypto_pnl_accounts")
     creds = {"api_key": account["api_key"], "api_secret": account["api_secret"]}
@@ -140,4 +164,67 @@ def _capital_flows(rows: list[dict], tz: str) -> dict:
         "deposits": round(deposits, 6),
         "withdrawals": round(withdrawals, 6),
         "net_invested": round(deposits - withdrawals, 6),
+    }
+
+
+@router.get("/pnl-positions")
+async def crypto_pnl_positions(account_id: str = Query(default=""), user: dict = Depends(get_current_user)) -> dict:
+    """Open positions on the account, straight from Delta's /v2/positions/margined,
+    signed with that account's own key (same call fetch_delta_open_positions makes for
+    the trading account). Prices are Delta's raw per-1-coin quotes; pnl_usd uses the
+    contract value (BTC 0.001, ETH 0.01) like the rest of the crypto code."""
+    db = get_mongo().raw
+    account = _pick_account(_accounts_for(db, user), account_id)
+    if not account.get("api_key") or not account.get("api_secret"):
+        raise HTTPException(status_code=400, detail=f"{account.get('name')}: API key/secret not set yet")
+    path = "/v2/positions/margined"
+
+    def fetch() -> dict:
+        headers = _signed_headers("GET", path, "", "", account["api_key"], account["api_secret"])
+        return requests.get(f"{DELTA_REST_BASE}{path}", headers=headers, timeout=10).json()
+
+    try:
+        data = await asyncio.to_thread(fetch)
+    except Exception as exc:
+        log.warning("[crypto pnl-positions] %s", exc)
+        raise HTTPException(status_code=502, detail=f"Delta positions request failed: {exc}")
+    if not data.get("success"):
+        error = data.get("error") or {}
+        detail = error.get("code") if isinstance(error, dict) else str(error)
+        context = error.get("context") if isinstance(error, dict) else None
+        raise HTTPException(status_code=502, detail=f"Delta rejected the positions request: {detail}{f' ({context})' if context else ''}")
+
+    positions = []
+    for p in data.get("result") or []:
+        size = float(p.get("size") or 0)
+        if not size:
+            continue
+        symbol = str(p.get("product_symbol") or "")
+        parsed = _parse_option_symbol(symbol)
+        underlying = parsed.get("underlying") or ("ETH" if "ETH" in symbol else "BTC")
+        cv = DELTA_CONTRACT_VALUE.get(underlying, 1.0)
+        entry = float(p.get("entry_price") or 0)
+        mark = float(p.get("mark_price") or 0)
+        positions.append({
+            "symbol": symbol,
+            "underlying": underlying,
+            "option_type": parsed.get("option_type") or "",
+            "strike": parsed.get("strike"),
+            "expiry": parsed.get("expiry") or "",
+            "side": "BUY" if size > 0 else "SELL",
+            "size": abs(size),
+            "entry_price": entry,
+            "mark_price": mark,
+            "pnl_usd": round((mark - entry) * size * cv, 6),
+            "margin_usd": float(p.get("margin") or 0),
+            "liquidation_price": float(p.get("liquidation_price") or 0) or None,
+            "realized_cashflow_usd": float(p.get("realized_cashflow") or 0),
+        })
+    positions.sort(key=lambda r: (r["underlying"], r["expiry"], r["symbol"]))
+    return {
+        "status": "success",
+        "account": {"id": str(account["_id"]), "name": account.get("name", "")},
+        "usd_inr_rate": get_usd_inr_rate(db),
+        "positions": positions,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
     }
