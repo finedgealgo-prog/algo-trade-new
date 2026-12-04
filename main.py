@@ -60,6 +60,7 @@ from api.routers import runtime_risk as runtime_risk_router
 from api.routers import auto_activation as auto_activation_router
 from api.routers import stock_history as stock_history_router
 from api.routers import algotest as algotest_router
+from api.routers import crypto_backtest as crypto_backtest_router
 from api.live_broadcast import broadcast_tick_update, refresh_legacy_open_tokens
 from orders.live_executor import LiveOrderExecutor
 from orders.order_engine import OrderEngine
@@ -107,6 +108,7 @@ app.include_router(runtime_risk_router.router)
 app.include_router(auto_activation_router.router)
 app.include_router(stock_history_router.router)
 app.include_router(algotest_router.router)
+app.include_router(crypto_backtest_router.router)
 
 settings = get_settings()
 tick_client = TickClient(settings.websocket_base_url, get_ltp_cache())
@@ -977,6 +979,8 @@ async def on_startup() -> None:
     from services import algotest_risk
     log.info("algotest_risk: restored %d armed rules", algotest_risk.load_active())
     _background_tasks.append(asyncio.create_task(algotest_risk.risk_loop(), name="algotest_risk"))
+    from services import crypto_backtest_sync
+    _background_tasks.append(asyncio.create_task(crypto_backtest_sync.sync_loop(), name="crypto_backtest_sync"))
     _background_tasks.append(asyncio.create_task(asyncio.to_thread(legacy_api.legacy_startup), name="legacy_startup"))
     straddle_alert.start_loop()
     tick_client.start()
