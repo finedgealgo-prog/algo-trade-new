@@ -41,10 +41,9 @@ from features.delta_exchange_client import (
     _parse_option_symbol,
     _signed_headers,
     build_delta_pnl_history,
-    fetch_delta_order_history,
-    fetch_delta_wallet_transactions,
     get_usd_inr_rate,
 )
+from features.delta_pnl_store import ensure_synced, load_rows
 from shared.auth.dependency import get_current_user
 from shared.db.mongo import get_mongo
 from shared.logging.logger import get_logger
@@ -99,6 +98,7 @@ async def crypto_pnl_accounts(user: dict = Depends(get_current_user)) -> dict:
 async def crypto_pnl_history(
     tz: str = Query(default="utc", pattern="^(utc|ist)$"),
     refresh: bool = Query(default=False),
+    full: bool = Query(default=False),
     account_id: str = Query(default=""),
     user: dict = Depends(get_current_user),
 ) -> dict:
@@ -108,11 +108,13 @@ async def crypto_pnl_history(
     if not account.get("api_key") or not account.get("api_secret"):
         raise HTTPException(status_code=400, detail=f"{account.get('name')}: API key/secret not set yet in crypto_pnl_accounts")
     creds = {"api_key": account["api_key"], "api_secret": account["api_secret"]}
+    # History comes from our own Mongo store (crypto_pnl_* collections). Only rows newer than what's
+    # stored are pulled from Delta; `refresh` forces that incremental sync now, `full` re-downloads
+    # the whole history. See features/delta_pnl_store.py.
+    acct_id = str(account["_id"])
     try:
-        rows, orders = await asyncio.gather(
-            asyncio.to_thread(fetch_delta_wallet_transactions, db, force=refresh, creds=creds),
-            asyncio.to_thread(fetch_delta_order_history, db, force=refresh, creds=creds),
-        )
+        sync = await asyncio.to_thread(ensure_synced, db, acct_id, creds, refresh=refresh, full=full)
+        rows, orders = await asyncio.to_thread(load_rows, db, acct_id)
     except Exception as exc:
         log.warning("[crypto pnl-history] %s", exc)
         raise HTTPException(status_code=502, detail=str(exc))
@@ -130,6 +132,8 @@ async def crypto_pnl_history(
         "usd_inr_rate": rate,
         **history,
         "capital": _capital_flows(rows, tz),
+        "sync": sync,
+        "wallet": await asyncio.to_thread(_wallet_now, creds),
     }
 
 
@@ -165,6 +169,27 @@ def _capital_flows(rows: list[dict], tz: str) -> dict:
         "withdrawals": round(withdrawals, 6),
         "net_invested": round(deposits - withdrawals, 6),
     }
+
+
+def _wallet_now(creds: dict) -> dict | None:
+    """The account's live USD wallet from Delta (/v2/wallet/balances) — the same
+    balance the Delta app shows as current capital. None if the call fails, so the
+    page falls back to invested + net PnL."""
+    path = "/v2/wallet/balances"
+    try:
+        headers = _signed_headers("GET", path, "", "", creds["api_key"], creds["api_secret"])
+        data = requests.get(f"{DELTA_REST_BASE}{path}", headers=headers, timeout=10).json()
+        if not data.get("success"):
+            return None
+        for w in data.get("result") or []:
+            if str(w.get("asset_symbol") or "") == "USD":
+                return {
+                    "balance_usd": float(w.get("balance") or 0),
+                    "available_usd": float(w.get("available_balance") or 0),
+                }
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[crypto pnl-history] wallet balance unavailable: %s", exc)
+    return None
 
 
 @router.get("/pnl-positions")
