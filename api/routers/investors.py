@@ -4,7 +4,8 @@ routers/investors.py
 Investor logins, managed by a sub-admin (user_details.role = "subadmin") from
 algo-admin's Investors page.
 
-  GET    /algo/investors                 → the investors THIS sub-admin created
+  GET    /algo/investors                 → the investors THIS sub-admin created (an admin: every
+                                           investor, with the sub-admin each one belongs to)
   GET    /algo/investors/pnl-accounts    → every enabled crypto_pnl_accounts entry (id, name)
   GET    /algo/investors/algotest-brokers → the sub-admin's AlgoTest broker accounts (id, name)
   POST   /algo/investors                 → create {name, mobile, password, pnl_account_id, algotest_broker_id}
@@ -87,14 +88,33 @@ def _check_account(db, account_id: str) -> str:
 
 
 def _own_investor(db, investor_id: str, user: dict) -> dict:
+    """The investor, if this login may manage it: a sub-admin only their own, an admin any."""
     doc = db[USERS_COLLECTION].find_one({"_id": ObjectId(investor_id)}) if ObjectId.is_valid(investor_id) else None
-    if not doc or doc.get("role") != "investor" or str(doc.get("created_by")) != str(user["_id"]):
+    if not doc or doc.get("role") != "investor":
+        raise HTTPException(status_code=404, detail="Investor not found")
+    if not user.get("is_admin") and str(doc.get("created_by")) != str(user["_id"]):
         raise HTTPException(status_code=404, detail="Investor not found")
     return doc
 
 
-def _view(doc: dict, names: dict[str, str]) -> dict[str, Any]:
+def _owners(db, docs: list[dict]) -> dict[str, dict[str, str]]:
+    """created_by id -> {name, mobile, role} of the sub-admin (or admin) who made each investor."""
+    ids = {str(d.get("created_by") or "") for d in docs}
+    oids = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
+    out: dict[str, dict[str, str]] = {}
+    for u in db[USERS_COLLECTION].find({"_id": {"$in": oids}}, {"name": 1, "mobile": 1, "role": 1, "is_admin": 1}):
+        out[str(u["_id"])] = {
+            "name": u.get("name", ""),
+            "mobile": u.get("mobile", ""),
+            "role": "admin" if u.get("is_admin") else str(u.get("role") or ""),
+        }
+    return out
+
+
+def _view(doc: dict, names: dict[str, str], owners: Optional[dict[str, dict[str, str]]] = None) -> dict[str, Any]:
     account_id = str(doc.get("pnl_account_id") or "")
+    owner_id = str(doc.get("created_by") or "")
+    owner = (owners or {}).get(owner_id, {})
     return {
         "id": str(doc["_id"]),
         "name": doc.get("name", ""),
@@ -104,6 +124,10 @@ def _view(doc: dict, names: dict[str, str]) -> dict[str, Any]:
         "algotest_broker_id": str(doc.get("algotest_broker_id") or ""),
         "is_active": bool(doc.get("is_active", True)),
         "created_at": doc.get("created_at"),
+        "created_by_id": owner_id,
+        "created_by_name": owner.get("name", ""),
+        "created_by_mobile": owner.get("mobile", ""),
+        "created_by_role": owner.get("role", ""),
     }
 
 
@@ -127,8 +151,12 @@ class UpdateInvestor(BaseModel):
 def list_investors(user: dict = Depends(_require_subadmin)) -> dict:
     db = get_mongo().raw
     names = _account_names(db)
-    docs = db[USERS_COLLECTION].find({"role": "investor", "created_by": str(user["_id"])}).sort("created_at", -1)
-    return {"status": "success", "investors": [_view(d, names) for d in docs]}
+    query: dict[str, Any] = {"role": "investor"}
+    if not user.get("is_admin"):
+        query["created_by"] = str(user["_id"])  # a sub-admin sees only their own
+    docs = list(db[USERS_COLLECTION].find(query).sort("created_at", -1))
+    owners = _owners(db, docs)
+    return {"status": "success", "all": bool(user.get("is_admin")), "investors": [_view(d, names, owners) for d in docs]}
 
 
 @router.get("/pnl-accounts")
@@ -139,10 +167,17 @@ def pnl_accounts(user: dict = Depends(_require_subadmin)) -> dict:
 
 
 @router.get("/algotest-brokers")
-async def algotest_brokers(user: dict = Depends(_require_subadmin)) -> dict:
+async def algotest_brokers(owner_id: str = "", user: dict = Depends(_require_subadmin)) -> dict:
     """Broker accounts on the sub-admin's own AlgoTest login (what the AlgoTest
-    Positions page groups by) — the investor is linked to one of these."""
-    by_id = await algotest_risk.broker_names(str(user["_id"]))
+    Positions page groups by) — the investor is linked to one of these. An admin
+    editing another sub-admin's investor passes owner_id to list THAT sub-admin's
+    accounts (the investor's Positions are read through their session)."""
+    session_user = str(user["_id"])
+    if owner_id and owner_id != session_user:
+        if not user.get("is_admin"):
+            raise HTTPException(status_code=403, detail="Only an admin can list another sub-admin's AlgoTest accounts")
+        session_user = owner_id
+    by_id = await algotest_risk.broker_names(session_user)
     rows = [{"id": bid, "name": (b.get("name") or b.get("alias") or bid)} for bid, b in by_id.items()]
     return {"status": "success", "brokers": sorted(rows, key=lambda r: r["name"].lower())}
 
@@ -173,7 +208,7 @@ def create_investor(payload: CreateInvestor, user: dict = Depends(_require_subad
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     doc["_id"] = db[USERS_COLLECTION].insert_one(doc).inserted_id
-    return {"status": "success", "investor": _view(doc, _account_names(db))}
+    return {"status": "success", "investor": _view(doc, _account_names(db), _owners(db, [doc]))}
 
 
 @router.put("/{investor_id}")
@@ -199,7 +234,7 @@ def update_investor(investor_id: str, payload: UpdateInvestor, user: dict = Depe
         changes["updated_at"] = datetime.now(timezone.utc).isoformat()
         db[USERS_COLLECTION].update_one({"_id": doc["_id"]}, {"$set": changes})
         doc.update(changes)
-    return {"status": "success", "investor": _view(doc, _account_names(db))}
+    return {"status": "success", "investor": _view(doc, _account_names(db), _owners(db, [doc]))}
 
 
 @router.delete("/{investor_id}")

@@ -1,0 +1,486 @@
+"""
+routers/strategy_scan.py
+────────────────────────
+algo-admin_2 Crypto → Strategy (CryptoStrategyScan.tsx): AlgoTest entry-time scan.
+Runs on the signed-in user's own AlgoTest session (AlgoTest Positions page login).
+Logic and rate-limit safety: services/strategy_time_scan.py.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from bson import ObjectId
+
+from services import algotest_client
+from services import strategy_time_scan as scan
+from services import algotest_portfolio_export as export
+from shared.auth.dependency import get_current_user
+
+router = APIRouter(prefix="/crypto/strategy-scan", tags=["strategy-scan"])
+
+
+def _uid(user: dict = Depends(get_current_user)) -> str:
+    uid = str(user.get("_id") or "")
+    if not uid:
+        raise HTTPException(status_code=401, detail="login required")
+    if str(user.get("role") or "") == "investor":
+        raise HTTPException(status_code=403, detail="Not available for investor logins")
+    return uid
+
+
+class CreateScan(BaseModel):
+    name: str = ""
+    payload: dict
+    raw: bool = False  # payload is a pasted AlgoTest request: do not normalise it
+    window_start: str = "21:00"
+    window_end: str = "08:00"
+    step_minutes: int = 5
+    gap_seconds: int = scan.DEFAULT_GAP_SECONDS
+    per_minute: int = scan.DEFAULT_PER_MINUTE  # most backtests sent to AlgoTest in any 60 seconds
+    batch_size: int = scan.DEFAULT_BATCH  # times in flight together (max scan.MAX_BATCH)
+    limit: Optional[int] = None  # 1 = test a single time first
+    account: str = "primary"  # which AlgoTest login runs it (scan.ACCOUNTS)
+
+
+class ResumeScan(BaseModel):
+    batch_size: Optional[int] = None
+    gap_seconds: Optional[int] = None
+    per_minute: Optional[int] = None
+
+
+def _bad(exc: scan.ScanError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _public(job: dict) -> dict:
+    job = {k: v for k, v in job.items() if k not in ("user_id", "unparsed_sample")}
+    job["slots"] = [{k: v for k, v in s.items() if k != "key"} for s in job["slots"]]
+    return job
+
+
+@router.post("/preview")
+def preview(body: CreateScan, uid: str = Depends(_uid)) -> dict:
+    try:
+        return scan.preview(body.payload, body.window_start, body.raw)
+    except scan.ScanError as exc:
+        raise _bad(exc)
+
+
+# async: scan.start() creates a task on the running event loop
+@router.post("/jobs")
+async def create(body: CreateScan, uid: str = Depends(_uid)) -> dict:
+    try:
+        if not _known(uid, body.account):
+            raise scan.ScanError("Unknown AlgoTest account")
+        if scan.running_job(uid, body.account):
+            raise scan.ScanError("This AlgoTest account already has a backtest in progress — pick the other account or wait")
+        job_id = scan.create_job(uid, name=body.name, payload=body.payload, window_start=body.window_start,
+                                 window_end=body.window_end, step_minutes=body.step_minutes,
+                                 gap_seconds=body.gap_seconds, batch_size=body.batch_size, per_minute=body.per_minute, limit=body.limit, raw=body.raw,
+                                 account=body.account)
+        scan.start(uid, job_id)
+        return _public(scan.get_job(uid, job_id))
+    except scan.ScanError as exc:
+        raise _bad(exc)
+
+
+class RerunScan(BaseModel):
+    account: str = "primary"
+    name: str = ""
+    window_start: str = "21:00"
+    window_end: str = "23:50"
+    exit_time: str = "17:29"  # an entry from 17:30 on exits at this time the next day
+
+
+@router.post("/jobs/{job_id}/rerun")
+async def rerun(job_id: str, body: RerunScan, uid: str = Depends(_uid)) -> dict:
+    """A copy of a previous backtest (same definition, dates, step, pacing) with another entry-time
+    window and exit time, run on the chosen AlgoTest account as a new backtest."""
+    try:
+        src = scan.get_job(uid, job_id)
+        if not _known(uid, body.account):
+            raise scan.ScanError("Unknown AlgoTest account")
+        if scan.running_job(uid, body.account):
+            raise scan.ScanError("This AlgoTest account already has a backtest in progress — pick another account or wait")
+        payload = {**src["payload"], "strategy": scan.set_exit_time(src["payload"]["strategy"], body.exit_time)}
+        name = body.name.strip() or f"{src.get('name') or 'scan'} {body.window_start}-{body.window_end} X{body.exit_time}"
+        new_id = scan.create_job(uid, name=name, payload=payload, window_start=body.window_start, window_end=body.window_end,
+                                 step_minutes=int(src.get("step_minutes") or 5), gap_seconds=int(src.get("gap_seconds") or scan.DEFAULT_GAP_SECONDS),
+                                 batch_size=int(src.get("batch_size") or scan.DEFAULT_BATCH), per_minute=int(src.get("per_minute") or scan.DEFAULT_PER_MINUTE),
+                                 raw=bool(src.get("raw")), account=body.account)
+        scan._update(new_id, rerun_of=str(src["_id"]))  # the source row shows this run's progress
+        scan.start(uid, new_id)
+        return _public(scan.get_job(uid, new_id))
+    except scan.ScanError as exc:
+        raise _bad(exc)
+
+
+@router.get("/jobs")
+async def jobs(uid: str = Depends(_uid)) -> dict:
+    docs = scan._db()[scan.JOBS].find({"user_id": uid}).sort("_id", -1).limit(300)
+    return {
+        "jobs": [scan.summary(d) for d in docs],
+        "used_today": scan.used_today(uid),
+        "min_gap_seconds": scan.MIN_GAP_SECONDS,
+    }
+
+
+@router.get("/jobs/{job_id}")
+async def job(job_id: str, uid: str = Depends(_uid)) -> dict:
+    try:
+        return _public(scan.get_job(uid, job_id))
+    except scan.ScanError as exc:
+        raise _bad(exc)
+
+
+@router.get("/jobs/{job_id}/results")
+def results(job_id: str, times: Optional[str] = None, uid: str = Depends(_uid)) -> dict:
+    try:
+        slots = scan.get_job_slots(scan.get_job(uid, job_id)["_id"])
+    except scan.ScanError as exc:
+        raise _bad(exc)
+    wanted = {t.strip() for t in times.split(",") if t.strip()} if times else None  # e.g. "00:05,06:50"
+    keys = {s["key"]: s["time"] for s in slots if s["status"] == "completed" and (wanted is None or s["time"] in wanted)}
+    docs = {d["_id"]: d for d in scan._db()[scan.RESULTS].find({"_id": {"$in": list(keys)}, "user_id": uid})}
+    return {"results": [{"time": t, "trades": docs[k]["trades"]} for k, t in keys.items() if k in docs]}
+
+
+# ── AlgoTest accounts: any number, added on the AlgoTest Accounts page ─────────
+# "primary" is the AlgoTest Positions login; every other account is a row in ACCOUNTS_COLL and
+# its login lives in algotest_session under scan.session_uid(user, account id).
+ACCOUNTS_COLL = "strategy_scan_accounts"
+
+
+def _accounts_db():
+    return scan._db()[ACCOUNTS_COLL]
+
+
+def _records(uid: str) -> list[dict]:
+    docs = list(_accounts_db().find({"user_id": uid}).sort("created_at", 1))
+    if not any(d["aid"] == "2" for d in docs):  # the earlier fixed "Account 2" becomes a normal account
+        legacy = algotest_client.get_session(scan.session_uid(uid, "2")) or {}
+        if legacy.get("phone"):
+            doc = {"user_id": uid, "aid": "2", "label": "Account 2", "created_at": scan._now()}
+            _accounts_db().insert_one(doc)
+            docs.append(doc)
+    return docs
+
+
+def _known(uid: str, account: str) -> bool:
+    return account == "primary" or any(d["aid"] == account for d in _records(uid))
+
+
+def _account_view(uid: str, account: str, label: str) -> dict:
+    st = algotest_client.session_status(scan.session_uid(uid, account))
+    busy = scan.running_job(uid, account)
+    name = ""
+    if busy:
+        doc = scan._db()[scan.JOBS].find_one({"_id": ObjectId(busy)}, {"name": 1}) or {}
+        name = doc.get("name") or ""
+    return {
+        "id": account,
+        "label": label,
+        "phone": st["phone"],
+        "configured": st["has_credentials"] or st["logged_in"],
+        "has_credentials": st["has_credentials"],
+        "expires_in_seconds": st["expires_in_seconds"],
+        "logged_in": st["logged_in"],
+        "last_error": st["last_error"],
+        "busy_job_id": busy,
+        "busy_job_name": name,
+    }
+
+
+def _view_of(uid: str, account: str) -> dict:
+    if account == "primary":
+        return _account_view(uid, "primary", "Account 1 (AlgoTest Positions)")
+    doc = next((d for d in _records(uid) if d["aid"] == account), None)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Unknown AlgoTest account")
+    return _account_view(uid, account, doc.get("label") or account)
+
+
+@router.get("/accounts")
+async def accounts(uid: str = Depends(_uid)) -> dict:
+    rows = [_account_view(uid, "primary", "Account 1 (AlgoTest Positions)")]
+    rows += [_account_view(uid, d["aid"], d.get("label") or d["aid"]) for d in _records(uid)]
+    return {"accounts": rows}
+
+
+class AccountBody(BaseModel):
+    label: str = ""
+    phone: str
+    password: str = ""  # empty on edit = keep the stored one
+
+
+def _store(uid: str, account: str, body: AccountBody) -> None:
+    phone = algotest_client._normalize_phone(body.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="Enter the AlgoTest phone number")
+    sid = scan.session_uid(uid, account)
+    stored = algotest_client.get_session(sid) or {}
+    password = body.password or stored.get("password") or ""
+    if not password:
+        raise HTTPException(status_code=400, detail="Enter the AlgoTest password")
+    for other in _records(uid):  # one login per AlgoTest number
+        if other["aid"] != account and (algotest_client.get_session(scan.session_uid(uid, other["aid"])) or {}).get("phone") == phone:
+            raise HTTPException(status_code=400, detail=f"{phone} is already added as {other.get('label') or other['aid']}")
+    if phone != stored.get("phone") or body.password:
+        algotest_client.logout(sid, forget_credentials=True)  # new login: drop the old session
+    algotest_client._coll().update_one({"_id": sid}, {"$set": {"phone": phone, "password": password}}, upsert=True)
+
+
+@router.post("/accounts")
+async def add_account(body: AccountBody, uid: str = Depends(_uid)) -> dict:
+    """Add an AlgoTest login. Nothing is sent to AlgoTest here: use Login, or it logs in by itself
+    when its first backtest is sent."""
+    if not body.password:
+        raise HTTPException(status_code=400, detail="Enter the AlgoTest password")
+    aid = uuid.uuid4().hex[:8]
+    _store(uid, aid, body)
+    label = body.label.strip() or f"Account {len(_records(uid)) + 2}"
+    _accounts_db().insert_one({"user_id": uid, "aid": aid, "label": label, "created_at": scan._now()})
+    return _view_of(uid, aid)
+
+
+@router.put("/accounts/{account}")
+async def edit_account(account: str, body: AccountBody, uid: str = Depends(_uid)) -> dict:
+    if account == "primary" or not _known(uid, account):
+        raise HTTPException(status_code=400, detail="Only accounts added on this page can be edited (Account 1 is the AlgoTest Positions login)")
+    if scan.running_job(uid, account):
+        raise HTTPException(status_code=400, detail="A backtest is running on this account")
+    _store(uid, account, body)
+    if body.label.strip():
+        _accounts_db().update_one({"user_id": uid, "aid": account}, {"$set": {"label": body.label.strip()}})
+    return _view_of(uid, account)
+
+
+@router.delete("/accounts/{account}")
+async def delete_account(account: str, uid: str = Depends(_uid)) -> dict:
+    if account == "primary" or not _known(uid, account):
+        raise HTTPException(status_code=400, detail="This account cannot be removed")
+    if scan.running_job(uid, account):
+        raise HTTPException(status_code=400, detail="A backtest is running on this account")
+    algotest_client.logout(scan.session_uid(uid, account), forget_credentials=True)
+    algotest_client._coll().delete_one({"_id": scan.session_uid(uid, account)})
+    _accounts_db().delete_many({"user_id": uid, "aid": account})
+    return {"ok": True}
+
+
+@router.post("/accounts/{account}/login")
+async def login_account(account: str, uid: str = Depends(_uid)) -> dict:
+    """Log in to AlgoTest now with the stored phone/password of this account."""
+    if not _known(uid, account):
+        raise HTTPException(status_code=400, detail="Unknown AlgoTest account")
+    if scan.running_job(uid, account):
+        raise HTTPException(status_code=400, detail="A backtest is running on this account")
+    try:
+        await algotest_client.login(scan.session_uid(uid, account))
+    except algotest_client.AlgoTestError as exc:
+        raise HTTPException(status_code=exc.status_code if exc.status_code < 500 else 502, detail=str(exc))
+    return _view_of(uid, account)
+
+
+# ── Day-wise combine: entry times the user switched off (kept until switched on again) ──
+class CombineOff(BaseModel):
+    off: list[str]
+
+
+@router.get("/prefs/combine-off")
+async def get_combine_off(uid: str = Depends(_uid)) -> dict:
+    doc = scan._db()["strategy_scan_prefs"].find_one({"_id": uid}) or {}
+    return {"off": doc.get("combine_off") or []}
+
+
+@router.put("/prefs/combine-off")
+async def put_combine_off(body: CombineOff, uid: str = Depends(_uid)) -> dict:
+    off = sorted({o[:120] for o in body.off if o})[:5000]
+    scan._db()["strategy_scan_prefs"].update_one({"_id": uid}, {"$set": {"combine_off": off}}, upsert=True)
+    return {"off": off}
+
+
+class TopPicks(BaseModel):
+    picks: list[str]
+
+
+@router.get("/prefs/top-picks")
+async def get_top_picks(uid: str = Depends(_uid)) -> dict:
+    """Entry times ticked in the "Top performers" tab (jobId|time|day), for its combined result."""
+    doc = scan._db()["strategy_scan_prefs"].find_one({"_id": uid}) or {}
+    return {"picks": doc.get("top_picks") or []}
+
+
+@router.put("/prefs/top-picks")
+async def put_top_picks(body: TopPicks, uid: str = Depends(_uid)) -> dict:
+    picks = sorted({p[:120] for p in body.picks if p})[:5000]
+    scan._db()["strategy_scan_prefs"].update_one({"_id": uid}, {"$set": {"top_picks": picks}}, upsert=True)
+    return {"picks": picks}
+
+
+@router.get("/prefs/top-off")
+async def get_top_off(uid: str = Depends(_uid)) -> dict:
+    """Entry times unticked in the Top performers combined result: listed there but not counted."""
+    doc = scan._db()["strategy_scan_prefs"].find_one({"_id": uid}) or {}
+    return {"off": doc.get("top_off") or []}
+
+
+@router.put("/prefs/top-off")
+async def put_top_off(body: CombineOff, uid: str = Depends(_uid)) -> dict:
+    off = sorted({o[:120] for o in body.off if o})[:5000]
+    scan._db()["strategy_scan_prefs"].update_one({"_id": uid}, {"$set": {"top_off": off}}, upsert=True)
+    return {"off": off}
+
+
+class QtyBody(BaseModel):
+    qty: dict[str, float]
+
+
+@router.get("/prefs/qty")
+async def get_qty(uid: str = Depends(_uid)) -> dict:
+    """Quantity (multiplier) of each entry time (jobId|time|day) in the combined results."""
+    doc = scan._db()["strategy_scan_prefs"].find_one({"_id": uid}) or {}
+    return {"qty": doc.get("qty") or {}}
+
+
+@router.put("/prefs/qty")
+async def put_qty(body: QtyBody, uid: str = Depends(_uid)) -> dict:
+    """Merge: only the given entry times change; qty 1 is the default and is not stored."""
+    doc = scan._db()["strategy_scan_prefs"].find_one({"_id": uid}) or {}
+    qty = dict(doc.get("qty") or {})
+    for key, value in list(body.qty.items())[:5000]:
+        if not key or value is None or value < 0 or value > 100000:
+            continue
+        key = key[:120]
+        if value == 1:
+            qty.pop(key, None)
+        else:
+            qty[key] = float(value)
+    scan._db()["strategy_scan_prefs"].update_one({"_id": uid}, {"$set": {"qty": qty}}, upsert=True)
+    return {"qty": qty}
+
+
+# ── AlgoTest import (Top performers → Portfolio Settings) — only the user's own (primary) AlgoTest login ──
+
+def _export_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, export.ExportError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, algotest_client.AlgoTestError):
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+    return HTTPException(status_code=502, detail=f"AlgoTest import failed: {exc}")
+
+
+@router.get("/algotest/portfolios")
+async def algotest_portfolios(uid: str = Depends(_uid)) -> dict:
+    try:
+        rows = await export.list_portfolios(uid)
+    except Exception as exc:  # noqa: BLE001
+        raise _export_error(exc)
+    status = algotest_client.session_status(scan.session_uid(uid, export.ACCOUNT))
+    return {"portfolios": rows, "account": status.get("phone", "")}
+
+
+class ImportItem(BaseModel):
+    pick_id: str
+    multiplier: float = 1
+
+
+class ImportBody(BaseModel):
+    items: list[ImportItem]
+    portfolio_id: Optional[str] = None
+    new_name: Optional[str] = None
+
+
+@router.post("/algotest/import")
+async def algotest_import(body: ImportBody, uid: str = Depends(_uid)) -> dict:
+    try:
+        return await export.import_picks(uid, [i.model_dump() for i in body.items][:500], body.portfolio_id or None, body.new_name)
+    except Exception as exc:  # noqa: BLE001
+        raise _export_error(exc)
+
+
+@router.get("/algotest/mapped")
+async def algotest_mapped(uid: str = Depends(_uid)) -> dict:
+    return {"mapped": export.mapped(uid)}
+
+
+class RenameBody(BaseModel):
+    name: str
+
+
+@router.put("/jobs/{job_id}/name")
+async def rename_job(job_id: str, body: RenameBody, uid: str = Depends(_uid)) -> dict:
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Enter a name")
+    try:
+        doc = scan.get_job(uid, job_id)
+    except scan.ScanError as exc:
+        raise _bad(exc)
+    scan._update(doc["_id"], name=name[:120])
+    return {"name": name[:120]}
+
+
+class MarkBody(BaseModel):
+    mark: str = ""  # "selected" | "avoided" | "" (not marked)
+
+
+@router.put("/jobs/{job_id}/mark")
+async def mark_job(job_id: str, body: MarkBody, uid: str = Depends(_uid)) -> dict:
+    """Your own verdict on a finished backtest's configuration, shown in Previous backtests."""
+    if body.mark not in ("", "selected", "avoided"):
+        raise HTTPException(status_code=400, detail="mark must be selected, avoided or empty")
+    try:
+        doc = scan.get_job(uid, job_id)
+    except scan.ScanError as exc:
+        raise _bad(exc)
+    scan._update(doc["_id"], mark=body.mark)
+    return {"mark": body.mark}
+
+
+class PickedTime(BaseModel):
+    time: str
+    day: str
+
+
+class SelectedBody(BaseModel):
+    selected: list[PickedTime]
+
+
+@router.put("/jobs/{job_id}/selected")
+async def save_selected(job_id: str, body: SelectedBody, uid: str = Depends(_uid)) -> dict:
+    """The (entry time, weekday) picks the user ticked for this scan; restored whenever it is opened."""
+    try:
+        doc = scan.get_job(uid, job_id)
+    except scan.ScanError as exc:
+        raise _bad(exc)
+    days = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+    seen, picks = set(), []
+    for p in body.selected:
+        if p.day in days and (p.time, p.day) not in seen:
+            seen.add((p.time, p.day))
+            picks.append({"time": p.time, "day": p.day})
+    scan._update(doc["_id"], selected=picks)
+    return {"selected": picks}
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume(job_id: str, body: ResumeScan, uid: str = Depends(_uid)) -> dict:
+    try:
+        scan.start(uid, job_id, body.batch_size, body.gap_seconds, body.per_minute)
+        return _public(scan.get_job(uid, job_id))
+    except scan.ScanError as exc:
+        raise _bad(exc)
+
+
+@router.post("/jobs/{job_id}/stop")
+async def stop(job_id: str, uid: str = Depends(_uid)) -> dict:
+    try:
+        scan.stop(uid, job_id)
+        return _public(scan.get_job(uid, job_id))
+    except scan.ScanError as exc:
+        raise _bad(exc)

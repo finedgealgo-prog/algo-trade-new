@@ -43,7 +43,7 @@ from features.delta_exchange_client import (
     build_delta_pnl_history,
     get_usd_inr_rate,
 )
-from features.delta_pnl_store import ensure_synced, load_rows
+from shared.brokers.delta.pnl_store import ensure_synced, load_rows
 from shared.auth.dependency import get_current_user
 from shared.db.mongo import get_mongo
 from shared.logging.logger import get_logger
@@ -110,7 +110,7 @@ async def crypto_pnl_history(
     creds = {"api_key": account["api_key"], "api_secret": account["api_secret"]}
     # History comes from our own Mongo store (crypto_pnl_* collections). Only rows newer than what's
     # stored are pulled from Delta; `refresh` forces that incremental sync now, `full` re-downloads
-    # the whole history. See features/delta_pnl_store.py.
+    # the whole history. See shared/brokers/delta/pnl_store.py.
     acct_id = str(account["_id"])
     try:
         sync = await asyncio.to_thread(ensure_synced, db, acct_id, creds, refresh=refresh, full=full)
