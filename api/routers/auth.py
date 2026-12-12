@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 
@@ -26,8 +26,13 @@ from shared.auth.dependency import get_current_user
 from shared.auth.service import (
     authenticate_user,
     create_access_token,
+    decode_access_token,
+    get_user_by_id,
+    hash_password,
     public_user,
     register_user,
+    verify_password,
+    USERS_COLLECTION,
 )
 from shared.db.mongo import get_mongo
 
@@ -105,3 +110,33 @@ def subscriptions(user: dict[str, Any] = Depends(get_current_user)) -> list[dict
             "created_at": d.get("created_at"),
         })
     return result
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+@router.post("/change-password")
+def change_password(payload: ChangePasswordRequest, authorization: Optional[str] = Header(None)) -> dict[str, Any]:
+    """The logged-in user changes their own password: the old one must match, the new one replaces it
+    (bcrypt hash in user_details.password). The token signature is always checked here, whatever
+    AUTH_ENFORCEMENT_ENABLED says — this must never run for an anonymous caller."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+    claims = decode_access_token(authorization.split(" ", 1)[1].strip())
+    mongo = get_mongo()
+    user = get_user_by_id(mongo, str(claims.get("sub") or ""))
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    if not verify_password(payload.old_password, str(user.get("password") or "")):
+        raise HTTPException(status_code=400, detail="Old password is incorrect")
+    if len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters")
+    if payload.new_password == payload.old_password:
+        raise HTTPException(status_code=400, detail="New password must be different from the old one")
+    mongo.raw[USERS_COLLECTION].update_one(
+        {"_id": user["_id"]},
+        {"$set": {"password": hash_password(payload.new_password), "password_changed_at": datetime.now(timezone.utc).isoformat()}},
+    )
+    return {"status": "success", "message": "Password changed"}
