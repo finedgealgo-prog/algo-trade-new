@@ -153,6 +153,15 @@ def _last_date(db, source: str = "own") -> Optional[int]:
     return int(doc["entry_date"]) if doc else None
 
 
+def _synced_date(db, source: str = "own") -> Optional[str]:
+    """The day the last successful sync covered (usually today). It can be later than the last trade date: AlgoTest
+    returns no trades for a day that has none yet (or that a dataset's strategies skip)."""
+    from services.crypto_backtest_sync import SYNCS
+
+    doc = db[CONFIG].find_one({"_id": SYNCS[source][0]}, {"last_sync_date": 1, "last_status": 1}) or {}
+    return doc.get("last_sync_date") if doc.get("last_status") == "success" else None
+
+
 def _first_date(db, source: str = "own") -> Optional[int]:
     doc = db[SOURCES[source][0]].find_one({}, {"entry_date": 1}, sort=[("entry_date", 1)])
     return int(doc["entry_date"]) if doc else None
@@ -305,6 +314,8 @@ def get_data(
     for iid in ids:
         by_item.setdefault(iid, [])
     first, last = _iso(_first_date(db, source)), _iso(_last_date(db, source))
+    synced = _synced_date(db, source)
+    synced = synced if synced and last and synced > last else last   # the page's date range ends on the synced day
     applied = {"start_date": _iso(start) or first, "end_date": _iso(end) or last}
 
     if _can_see_details(user):
@@ -317,6 +328,7 @@ def get_data(
             "can_manage": True,
             "first_date": first,
             "last_date": last,
+            "synced_date": synced,
             **applied,
         }
 
@@ -345,6 +357,7 @@ def get_data(
         "can_manage": False,
         "first_date": first,
         "last_date": last,
+        "synced_date": synced,
         **applied,
     }
 
@@ -458,8 +471,10 @@ def get_manual_sync(user: dict = Depends(_require_subadmin)) -> dict:
 
 @router.post("/sync/all")
 async def run_manual_sync(body: Optional[SyncAllBody] = None, user: dict = Depends(_require_subadmin)) -> dict:
-    """Manual Sync button: re-backtests our strategies, the old ones, then CryptoX, from start_date
-    to today and replaces the stored data for those dates. Runs in the background — poll GET /sync/all."""
+    """Manual Sync button: runs the same sync as the daily job for our strategies, the old ones, then CryptoX — strategy
+    list from AlgoTest first, then backtests only the days that still need data. With start_date, that span is also
+    re-backtested and the stored trades in it replaced (use it after editing a strategy). Runs in the background —
+    poll GET /sync/all."""
     from services import crypto_backtest_sync
     start = _iso(_parse_day(body.start_date if body else None, "start_date"))
     if start and start > crypto_backtest_sync.now_ist().strftime("%Y-%m-%d"):

@@ -51,7 +51,11 @@ SYNCS = {
     "cryptox": ("algotest_sync_cryptox", "6ac885275ef3a36ba38af2f2"),
 }
 FIRST_BACKFILL_DAYS = 365  # CryptoX, when nothing is stored yet
-MANUAL_SYNC_DAYS = 365  # Manual Sync button, when no start date is given
+BACKFILL_START = "2025-01-01"  # our strategies keep history from here (two years); older days are never asked for
+BACKTEST_CHUNK_DAYS = 180      # one AlgoTest backtest run covers at most this many days
+GAP_JOIN_DAYS = 7              # missing days closer together than this are fetched in one run
+MAX_NO_TRADE_DATES = 800       # days a run found no trades on (kept so they are not asked for again and again)
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 DEFAULT_RUN_AT = "22:00"
 NOTIFY_MOBILE = "7667662644"
 
@@ -185,10 +189,140 @@ async def _attempt(user_id: str, portfolio_id: str, start_date: str, end_date: s
             raise SyncError(f"Timed out after {POLL_TIMEOUT_SECONDS // 60} min (status={status or '?'}, progress={last_progress})")
 
 
+# ── 1. strategy list: follow the AlgoTest portfolio ────────────────────────────
+def _wanted_items(strategies: list) -> list[dict]:
+    items = []
+    for st in strategies:
+        if not isinstance(st, dict) or not st.get("_id"):
+            continue
+        wd = st.get("weekdays") if isinstance(st.get("weekdays"), dict) else {}
+        items.append({
+            "item_id": str(st["_id"]),
+            "name": str(st.get("name") or st["_id"]),
+            "ticker": str(st.get("underlying") or ""),
+            "checked": bool(st.get("checked", True)),
+            "multiplier": st.get("multiplier", 1),
+            "weekdays": {d: bool(wd.get(d, True)) for d in WEEKDAYS},
+        })
+    return items
+
+
+async def sync_strategy_list(source: str, portfolio_id: str, user_id: str) -> dict:
+    """Read the portfolio's strategies from AlgoTest (GET /portfolio/<id>) and make our strategy list match:
+    new strategies are added, changed ones (name / on-off / multiplier / weekdays) updated, strategies that are
+    no longer in the portfolio removed together with their stored trades. A reply with no strategies, or one that
+    would remove more than half of them, is treated as a bad reply and changes nothing.
+    Returns {added:[...], removed:[...], changed:[...], name, skipped: reason|""}."""
+    from api.routers import crypto_backtest as cb
+
+    data = await algotest_client.request(user_id, "GET", f"/portfolio/{portfolio_id}", timeout=40)
+    strategies = data.get("strategies") if isinstance(data, dict) else None
+    wanted = _wanted_items(strategies or [])
+    out: dict[str, Any] = {"added": [], "removed": [], "changed": [], "name": "", "skipped": ""}
+    if not wanted:
+        out["skipped"] = "AlgoTest returned no strategies — list left as it is"
+        return out
+
+    def _apply() -> None:
+        db = cb._db()
+        trades_coll, config_id, _ = cb.SOURCES[source]
+        cfg = db[cb.CONFIG].find_one({"_id": config_id}) or {"_id": config_id, "name": "", "usd_inr_rate": 85, "items": []}
+        have = {str(i.get("item_id")): i for i in cfg.get("items", [])}
+        want = {i["item_id"]: i for i in wanted}
+        added = [i for i in want if i not in have]
+        removed = [i for i in have if i not in want]
+        changed = [i for i in want if i in have and any(have[i].get(k) != want[i][k] for k in want[i])]
+        if removed and have and len(removed) > len(have) / 2:
+            out["skipped"] = f"would remove {len(removed)} of {len(have)} strategies — treated as a bad reply, list left as it is"
+            return
+        name = str((data or {}).get("name") or cfg.get("name") or "")
+        if added or removed or changed or name != cfg.get("name"):
+            cfg["items"] = wanted                    # portfolio order, portfolio values
+            cfg["name"] = name
+            db[cb.CONFIG].replace_one({"_id": config_id}, cfg, upsert=True)
+        if removed:
+            db[trades_coll].delete_many({"item_id": {"$in": removed}})
+        out.update(added=added, removed=removed, changed=changed, name=name)
+
+    await asyncio.to_thread(_apply)
+    return out
+
+
+# ── 2. which days still need a backtest ────────────────────────────────────────
+def _plan_ranges(source: str, strategy_list: dict, today: str, no_trade: set[str]) -> list[tuple[str, str]]:
+    """Date windows to backtest, as [(start, end)] ISO strings.
+    • a new strategy, or nothing stored yet  → the whole history (BACKFILL_START → today) in one go;
+    • otherwise: every day since BACKFILL_START that should have trades (a strategy is on that weekday) but has none
+      stored — plus the last LOOKBACK_DAYS days, which are always re-read because today's trades keep arriving."""
+    from api.routers import crypto_backtest as cb
+
+    db = cb._db()
+    trades_coll, config_id, _ = cb.SOURCES[source]
+    have = {int(d) for d in db[trades_coll].distinct("entry_date")}
+    cfg = db[cb.CONFIG].find_one({"_id": config_id}) or {}
+    on = set()
+    for i in cfg.get("items", []):
+        if i.get("checked", True):
+            on |= {d for d in WEEKDAYS if (i.get("weekdays") or {}).get(d, True)}
+    floor = BACKFILL_START if source == "own" else (cb._iso(min(have)) if have else (now_ist() - timedelta(days=FIRST_BACKFILL_DAYS)).strftime("%Y-%m-%d"))
+    end = datetime.strptime(today, "%Y-%m-%d").date()
+    day = datetime.strptime(floor, "%Y-%m-%d").date()
+    if strategy_list.get("added") or not have:
+        return _chunk([(floor, today)])
+    tail_from = end - timedelta(days=LOOKBACK_DAYS)
+    missing = []
+    while day <= end:
+        iso = day.strftime("%Y-%m-%d")
+        if day >= tail_from or (WEEKDAYS[day.weekday()] in on and int(iso.replace("-", "")) not in have and iso not in no_trade):
+            missing.append(day)
+        day += timedelta(days=1)
+    ranges: list[tuple[Any, Any]] = []
+    for d in missing:
+        if ranges and (d - ranges[-1][1]).days <= GAP_JOIN_DAYS:
+            ranges[-1] = (ranges[-1][0], d)
+        else:
+            ranges.append((d, d))
+    return _chunk([(a.strftime("%Y-%m-%d"), b.strftime("%Y-%m-%d")) for a, b in ranges])
+
+
+def _chunk(ranges: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    out = []
+    for a, b in ranges:
+        start, end = datetime.strptime(a, "%Y-%m-%d").date(), datetime.strptime(b, "%Y-%m-%d").date()
+        while start <= end:
+            stop = min(end, start + timedelta(days=BACKTEST_CHUNK_DAYS - 1))
+            out.append((start.strftime("%Y-%m-%d"), stop.strftime("%Y-%m-%d")))
+            start = stop + timedelta(days=1)
+    return out
+
+
+def _remember_no_trade_days(source: str, start: str, end: str, today: str, known: set[str]) -> set[str]:
+    """After a window was backtested: days in it that are still empty (and are not today / yesterday, which may still
+    be filling) had no trades — remember them so the next run does not ask again."""
+    from api.routers import crypto_backtest as cb
+
+    db = cb._db()
+    trades_coll, config_id, _ = cb.SOURCES[source]
+    have = {int(d) for d in db[trades_coll].distinct("entry_date", {"entry_date": {"$gte": int(start.replace("-", "")), "$lte": int(end.replace("-", ""))}})}
+    cutoff = (datetime.strptime(today, "%Y-%m-%d").date() - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    day, last = datetime.strptime(start, "%Y-%m-%d").date(), datetime.strptime(end, "%Y-%m-%d").date()
+    while day <= last:
+        iso = day.strftime("%Y-%m-%d")
+        if iso < cutoff and int(iso.replace("-", "")) not in have:
+            known.add(iso)
+        day += timedelta(days=1)
+    return known
+
+
 async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, end_date: Optional[str] = None,
-                   source: str = "own", replace: bool = False) -> dict:
-    """Run one sync (with one retry). Never raises for AlgoTest/ingest errors —
-    returns {"ok": False, "error": ...} and sends the Telegram alert instead."""
+                   source: str = "own", replace: bool = False, refresh_from: Optional[str] = None) -> dict:
+    """One sync. Every run first makes the strategy list match the AlgoTest portfolio, then backtests:
+      • automatic AND the Manual Sync button (no dates): only the days that still need data — see _plan_ranges;
+      • refresh_from (Manual Sync with a "re-read from" date): that window is also re-backtested and the stored trades
+        in it are replaced — the way to pick up a strategy you edited on AlgoTest;
+      • start_date/end_date (single-source sync/run endpoint): exactly that window (replace=True overwrites it).
+    Each window is tried twice. Never raises for AlgoTest/ingest errors: returns {"ok": False, "error": ...} and
+    sends the Telegram alert instead."""
     from api.routers import crypto_backtest as cb
 
     if _run_lock.locked():
@@ -198,54 +332,82 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
         portfolio_id = settings["portfolio_id"]
         user_id = settings["session_user_id"]
         today = now_ist().strftime("%Y-%m-%d")
-        if not start_date:
-            # Default window = last 3 days. If the last successful sync is older than that
-            # (missed days / server down), start from the last sync date instead.
-            start_date = (now_ist() - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-            last = settings.get("last_sync_date") or cb._iso(await asyncio.to_thread(lambda: cb._last_date(cb._db(), source)))
-            if last and last < start_date:
-                start_date = last
-            elif not last and source == "cryptox":
-                start_date = (now_ist() - timedelta(days=FIRST_BACKFILL_DAYS)).strftime("%Y-%m-%d")
         end_date = end_date or today
-        if start_date > end_date:
-            start_date = end_date
-
         await asyncio.to_thread(_set_state, source, last_run_at=datetime.now(timezone.utc).isoformat(),
                                 last_status="running", last_error="")
-        log.info("[crypto backtest sync] %s run portfolio=%s %s → %s", trigger, portfolio_id, start_date, end_date)
 
         errors: list[str] = []
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            if not user_id:
+                raise SyncError(f"No app user with mobile {NOTIFY_MOBILE} to take the AlgoTest session from")
+            # 1. strategy list (a failure here is reported but does not stop the backtest import)
+            strategy_list: dict[str, Any] = {"added": [], "removed": [], "changed": [], "skipped": ""}
             try:
-                if not user_id:
-                    raise SyncError(f"No app user with mobile {NOTIFY_MOBILE} to take the AlgoTest session from")
-                payload = await _attempt(user_id, portfolio_id, start_date, end_date)
-                by_item = cb.parse_algotest_response(payload)
-                filename = f"auto-sync {portfolio_id} {start_date}..{end_date}"
-                date_range = (int(start_date.replace("-", "")), int(end_date.replace("-", ""))) if replace else None
-                summary = await asyncio.to_thread(cb.ingest, cb._db(), by_item, mode="range" if replace else "append",
-                                                  date_range=date_range, filename=filename,
-                                                  user={"name": f"AlgoTest auto sync ({trigger})"}, source=source)
-                await asyncio.to_thread(_set_state, source, last_status="success", last_error="", last_summary=summary,
-                                        last_sync_date=end_date)
-                log.info("[crypto backtest sync] ok attempt=%d added=%d", attempt, summary.get("added", 0))
-                return {"ok": True, "attempts": attempt, "summary": summary}
-            except (algotest_client.AlgoTestError, SyncError, ValueError) as exc:
-                errors.append(str(exc))
-            except Exception as exc:  # unexpected — still retry / alert, never kill the loop
-                log.exception("[crypto backtest sync] attempt %d crashed", attempt)
-                errors.append(f"{type(exc).__name__}: {exc}")
-            log.warning("[crypto backtest sync] attempt %d/%d failed: %s", attempt, MAX_ATTEMPTS, errors[-1])
+                strategy_list = await sync_strategy_list(source, portfolio_id, user_id)
+                if strategy_list.get("added") or strategy_list.get("removed") or strategy_list.get("changed"):
+                    log.info("[crypto backtest sync] %s strategies: +%d -%d ~%d", source, len(strategy_list["added"]),
+                             len(strategy_list["removed"]), len(strategy_list["changed"]))
+            except Exception as exc:
+                log.warning("[crypto backtest sync] %s strategy list not updated: %s", source, exc)
+                strategy_list["skipped"] = f"strategy list not updated: {str(exc)[:160]}"
+            # 2. which windows
+            no_trade = set(settings.get("no_trade_dates") or [])
+            if start_date:
+                windows = [(start_date if start_date <= end_date else end_date, end_date, replace)]
+            else:
+                planned = await asyncio.to_thread(_plan_ranges, source, strategy_list, today, no_trade)
+                refresh = _chunk([(min(refresh_from, end_date), end_date)]) if refresh_from else []
+                # a planned window that starts inside the refreshed span is already covered by it
+                windows = [(a, b, True) for a, b in refresh] + [(a, b, False) for a, b in planned if not refresh_from or b < refresh_from]
+            log.info("[crypto backtest sync] %s %s portfolio=%s windows=%s", trigger, source, portfolio_id, windows)
+        except (algotest_client.AlgoTestError, SyncError, ValueError) as exc:
+            windows, strategy_list, no_trade = [], {}, set()
+            errors.append(str(exc))
+
+        runs: list[dict] = []
+        added_total = 0
+        for start, end, win_replace in windows if not errors else []:
+            last_error = ""
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                try:
+                    payload = await _attempt(user_id, portfolio_id, start, end)
+                    by_item = cb.parse_algotest_response(payload)
+                    use_replace = win_replace
+                    summary = await asyncio.to_thread(
+                        cb.ingest, cb._db(), by_item, mode="range" if use_replace else "append",
+                        date_range=(int(start.replace("-", "")), int(end.replace("-", ""))) if use_replace else None,
+                        filename=f"auto-sync {portfolio_id} {start}..{end}", user={"name": f"AlgoTest auto sync ({trigger})"}, source=source)
+                    added_total += int(summary.get("added", 0))
+                    runs.append({"from": start, "to": end, "added": summary.get("added", 0)})
+                    no_trade = await asyncio.to_thread(_remember_no_trade_days, source, start, end, today, no_trade)
+                    last_error = ""
+                    log.info("[crypto backtest sync] %s %s..%s ok added=%d", source, start, end, summary.get("added", 0))
+                    break
+                except (algotest_client.AlgoTestError, SyncError, ValueError) as exc:
+                    last_error = str(exc)
+                except Exception as exc:  # unexpected — still retry / alert, never kill the loop
+                    log.exception("[crypto backtest sync] %s %s..%s crashed", source, start, end)
+                    last_error = f"{type(exc).__name__}: {exc}"
+                log.warning("[crypto backtest sync] %s %s..%s attempt %d/%d failed: %s", source, start, end, attempt, MAX_ATTEMPTS, last_error)
+            if last_error:
+                errors.append(f"{start}..{end}: {last_error}")
+                break  # later windows would fail the same way; the next run picks them up again
+
+        if not errors:
+            last_summary = {"added": added_total, "runs": runs, "strategies": {k: strategy_list.get(k, []) for k in ("added", "removed", "changed")},
+                            "strategy_list_note": strategy_list.get("skipped", ""), "windows": len(windows)}
+            await asyncio.to_thread(_set_state, source, last_status="success", last_error="", last_summary=last_summary,
+                                    last_sync_date=end_date, no_trade_dates=sorted(no_trade)[-MAX_NO_TRADE_DATES:])
+            return {"ok": True, "attempts": 1, "summary": last_summary}
 
         error = errors[-1][:500]
         await asyncio.to_thread(_set_state, source, last_status="failed", last_error=error)
         lines = [
             f"Backtest import FAILED ({ {'own': 'our strategies', 'old': 'old strategies', 'cryptox': 'CryptoX'}[source] })",
             f"Portfolio: {portfolio_id}",
-            f"Dates: {start_date} → {end_date}",
+            f"Dates: {windows[0][0] if windows else start_date or '-'} → {end_date}",
             f"Trigger: {trigger}",
-            *[f"Attempt {i}: {e[:300]}" for i, e in enumerate(errors, start=1)],
+            *[f"Error {i}: {e[:300]}" for i, e in enumerate(errors, start=1)],
         ]
         await asyncio.to_thread(_notify, lines, f"{portfolio_id}:{end_date}:{datetime.now(timezone.utc).timestamp():.0f}")
         return {"ok": False, "attempts": len(errors), "error": error}
@@ -260,14 +422,15 @@ def manual_state() -> dict:
     return {**_manual, "results": dict(_manual["results"])}
 
 
-async def _run_manual(start_date: str, who: str) -> None:
+async def _run_manual(start_date: Optional[str], who: str) -> None:
     try:
         for source in SYNCS:
             _manual["current"] = source
             while _run_lock.locked():  # let a running auto sync finish first
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
             try:
-                res = await run_sync(trigger=f"manual by {who}".strip(), start_date=start_date, source=source, replace=True)
+                # same steps as the daily sync (strategy list, then only the days that need data); a chosen date also re-reads that span
+                res = await run_sync(trigger=f"manual by {who}".strip(), source=source, refresh_from=start_date)
             except Exception as exc:  # noqa: BLE001 — the other datasets must still run
                 log.exception("[crypto backtest sync] manual %s crashed", source)
                 res = {"ok": False, "error": str(exc)}
@@ -280,7 +443,6 @@ def start_manual_sync(start_date: Optional[str], who: str) -> bool:
     """Start in the background; False if one is already running."""
     if _manual["running"]:
         return False
-    start_date = start_date or (now_ist() - timedelta(days=MANUAL_SYNC_DAYS)).strftime("%Y-%m-%d")
     _manual.update(running=True, current="own", start_date=start_date, finished_at=None, results={})
     task = asyncio.create_task(_run_manual(start_date, who))
     _manual_tasks.add(task)
