@@ -28,6 +28,8 @@ Any logged-in user can view it (not admin-only).
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 
 import requests
 from datetime import datetime, timedelta, timezone
@@ -112,6 +114,8 @@ async def crypto_pnl_history(
     # stored are pulled from Delta; `refresh` forces that incremental sync now, `full` re-downloads
     # the whole history. See shared/brokers/delta/pnl_store.py.
     acct_id = str(account["_id"])
+    # The wallet balance is a live Delta call, so it runs alongside the database work.
+    wallet_task = asyncio.create_task(asyncio.to_thread(_wallet_cached, creds, refresh or full))
     try:
         sync = await asyncio.to_thread(ensure_synced, db, acct_id, creds, refresh=refresh, full=full)
         rows, orders = await asyncio.to_thread(load_rows, db, acct_id)
@@ -133,7 +137,7 @@ async def crypto_pnl_history(
         **history,
         "capital": _capital_flows(rows, tz),
         "sync": sync,
-        "wallet": await asyncio.to_thread(_wallet_now, creds),
+        "wallet": await wallet_task,
     }
 
 
@@ -169,6 +173,29 @@ def _capital_flows(rows: list[dict], tz: str) -> dict:
         "withdrawals": round(withdrawals, 6),
         "net_invested": round(deposits - withdrawals, 6),
     }
+
+
+_WALLET_TTL_SECONDS = 30
+_wallet_cache: dict[str, tuple[float, dict]] = {}  # api_key → (fetched at, balance)
+
+
+def _wallet_cached(creds: dict, force: bool = False) -> dict | None:
+    """Last known balance at once; an old one is refreshed in the background. Waits on Delta only
+    when nothing is cached yet or `force` (the Refresh button)."""
+    key = creds["api_key"]
+
+    def fetch() -> dict | None:
+        wallet = _wallet_now(creds)
+        if wallet is not None:
+            _wallet_cache[key] = (time.time(), wallet)
+        return wallet
+
+    cached = _wallet_cache.get(key)
+    if force or not cached:
+        return fetch()
+    if time.time() - cached[0] > _WALLET_TTL_SECONDS:
+        threading.Thread(target=fetch, daemon=True).start()
+    return cached[1]
 
 
 def _wallet_now(creds: dict) -> dict | None:

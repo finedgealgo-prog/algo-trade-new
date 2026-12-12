@@ -23,6 +23,10 @@ Settings live in Mongo crypto_backtest_config {_id:"algotest_sync"} so the portf
 can be changed from the Backtest Upload page without a deploy:
   {portfolio_id, enabled, run_at:"HH:MM" IST, session_user_id,
    last_run_date, last_run_at, last_status, last_error, last_summary, last_sync_date}
+The same job runs for the old strategy set (source="old", settings doc algotest_sync_old)
+and the CryptoX portfolio (source="cryptox", settings doc algotest_sync_cryptox).
+For CryptoX, with nothing stored yet, it runs at once and pulls one year.
+
 The AlgoTest session used is session_user_id's (services/algotest_client.py), which
 re-logs in on its own with the stored phone/password.
 """
@@ -40,8 +44,14 @@ from shared.logging.logger import get_logger
 log = get_logger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
-SYNC_ID = "algotest_sync"
-DEFAULT_PORTFOLIO_ID = "6b02d87fb4ea17f85053b8ca"
+# source → (settings doc id, default AlgoTest portfolio id)
+SYNCS = {
+    "own": ("algotest_sync", "6b16c90acdf33f590911d2ef"),  # BTC-NEW-ALL-LIST
+    "old": ("algotest_sync_old", "6b02d87fb4ea17f85053b8ca"),  # the previous FinEdge set
+    "cryptox": ("algotest_sync_cryptox", "6ac885275ef3a36ba38af2f2"),
+}
+FIRST_BACKFILL_DAYS = 365  # CryptoX, when nothing is stored yet
+MANUAL_SYNC_DAYS = 365  # Manual Sync button, when no start date is given
 DEFAULT_RUN_AT = "22:00"
 NOTIFY_MOBILE = "7667662644"
 
@@ -53,6 +63,7 @@ LOOP_POLL_SECONDS = 60
 _FAILED_STATUSES = {"failed", "error", "errored", "cancelled", "canceled"}
 
 _run_lock = asyncio.Lock()
+_first_fill_tried: set[str] = set()  # the empty-dataset import is tried once per server start
 
 
 class SyncError(Exception):
@@ -73,10 +84,11 @@ def _default_session_user_id() -> str:
     return str(user["_id"]) if user else ""
 
 
-def get_settings() -> dict:
-    doc = _coll().find_one({"_id": SYNC_ID}) or {}
+def get_settings(source: str = "own") -> dict:
+    sync_id, default_portfolio = SYNCS[source]
+    doc = _coll().find_one({"_id": sync_id}) or {}
     out = {
-        "portfolio_id": DEFAULT_PORTFOLIO_ID,
+        "portfolio_id": default_portfolio,
         "enabled": True,
         "run_at": DEFAULT_RUN_AT,
         "session_user_id": "",
@@ -95,7 +107,7 @@ def get_settings() -> dict:
     return out
 
 
-def save_settings(*, portfolio_id: str, enabled: bool, run_at: str) -> dict:
+def save_settings(*, portfolio_id: str, enabled: bool, run_at: str, source: str = "own") -> dict:
     portfolio_id = (portfolio_id or "").strip()
     if not portfolio_id:
         raise ValueError("portfolio_id is required")
@@ -104,15 +116,15 @@ def save_settings(*, portfolio_id: str, enabled: bool, run_at: str) -> dict:
     except ValueError:
         raise ValueError("run_at must be HH:MM (IST)")
     _coll().update_one(
-        {"_id": SYNC_ID},
+        {"_id": SYNCS[source][0]},
         {"$set": {"portfolio_id": portfolio_id, "enabled": bool(enabled), "run_at": run_at}},
         upsert=True,
     )
-    return get_settings()
+    return get_settings(source)
 
 
-def _set_state(**fields: Any) -> None:
-    _coll().update_one({"_id": SYNC_ID}, {"$set": fields}, upsert=True)
+def _set_state(source: str, /, **fields: Any) -> None:
+    _coll().update_one({"_id": SYNCS[source][0]}, {"$set": fields}, upsert=True)
 
 
 def _notify(lines: list[str], ref: str) -> None:
@@ -137,7 +149,7 @@ async def _attempt(user_id: str, portfolio_id: str, start_date: str, end_date: s
         "start_date": start_date,
         "end_date": end_date,
     }
-    started = await algotest_client.request(user_id, "POST", "/backtest_portfolio", json_body=body)
+    started = await algotest_client.request(user_id, "POST", "/backtest_portfolio", json_body=body, timeout=60)
     # POST → {"backtest_ids": [...]} — one per strategy; the completed GET's result
     # items carry the same ids as `_id`, so an older finished run is never mistaken for this one.
     expected_ids = {str(i) for i in (started or {}).get("backtest_ids") or []} if isinstance(started, dict) else set()
@@ -147,7 +159,8 @@ async def _attempt(user_id: str, portfolio_id: str, start_date: str, end_date: s
     last_progress: Any = None
     while True:
         await asyncio.sleep(POLL_INTERVAL_SECONDS)
-        payload = await algotest_client.request(user_id, "GET", f"/backtest_portfolio/{portfolio_id}")
+        # a year of results is large, so allow it longer than the default
+        payload = await algotest_client.request(user_id, "GET", f"/backtest_portfolio/{portfolio_id}", timeout=120)
         if not isinstance(payload, dict):
             raise SyncError(f"Unexpected progress response: {str(payload)[:200]}")
         status = str(payload.get("status") or "").lower()
@@ -172,7 +185,8 @@ async def _attempt(user_id: str, portfolio_id: str, start_date: str, end_date: s
             raise SyncError(f"Timed out after {POLL_TIMEOUT_SECONDS // 60} min (status={status or '?'}, progress={last_progress})")
 
 
-async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, end_date: Optional[str] = None) -> dict:
+async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, end_date: Optional[str] = None,
+                   source: str = "own", replace: bool = False) -> dict:
     """Run one sync (with one retry). Never raises for AlgoTest/ingest errors —
     returns {"ok": False, "error": ...} and sends the Telegram alert instead."""
     from api.routers import crypto_backtest as cb
@@ -180,7 +194,7 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
     if _run_lock.locked():
         return {"ok": False, "error": "A sync is already running"}
     async with _run_lock:
-        settings = await asyncio.to_thread(get_settings)
+        settings = await asyncio.to_thread(get_settings, source)
         portfolio_id = settings["portfolio_id"]
         user_id = settings["session_user_id"]
         today = now_ist().strftime("%Y-%m-%d")
@@ -188,14 +202,16 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
             # Default window = last 3 days. If the last successful sync is older than that
             # (missed days / server down), start from the last sync date instead.
             start_date = (now_ist() - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-            last = settings.get("last_sync_date") or cb._iso(await asyncio.to_thread(lambda: cb._last_date(cb._db())))
+            last = settings.get("last_sync_date") or cb._iso(await asyncio.to_thread(lambda: cb._last_date(cb._db(), source)))
             if last and last < start_date:
                 start_date = last
+            elif not last and source == "cryptox":
+                start_date = (now_ist() - timedelta(days=FIRST_BACKFILL_DAYS)).strftime("%Y-%m-%d")
         end_date = end_date or today
         if start_date > end_date:
             start_date = end_date
 
-        await asyncio.to_thread(_set_state, last_run_at=datetime.now(timezone.utc).isoformat(),
+        await asyncio.to_thread(_set_state, source, last_run_at=datetime.now(timezone.utc).isoformat(),
                                 last_status="running", last_error="")
         log.info("[crypto backtest sync] %s run portfolio=%s %s → %s", trigger, portfolio_id, start_date, end_date)
 
@@ -207,9 +223,11 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
                 payload = await _attempt(user_id, portfolio_id, start_date, end_date)
                 by_item = cb.parse_algotest_response(payload)
                 filename = f"auto-sync {portfolio_id} {start_date}..{end_date}"
-                summary = await asyncio.to_thread(cb.ingest, cb._db(), by_item, mode="append", filename=filename,
-                                                  user={"name": f"AlgoTest auto sync ({trigger})"})
-                await asyncio.to_thread(_set_state, last_status="success", last_error="", last_summary=summary,
+                date_range = (int(start_date.replace("-", "")), int(end_date.replace("-", ""))) if replace else None
+                summary = await asyncio.to_thread(cb.ingest, cb._db(), by_item, mode="range" if replace else "append",
+                                                  date_range=date_range, filename=filename,
+                                                  user={"name": f"AlgoTest auto sync ({trigger})"}, source=source)
+                await asyncio.to_thread(_set_state, source, last_status="success", last_error="", last_summary=summary,
                                         last_sync_date=end_date)
                 log.info("[crypto backtest sync] ok attempt=%d added=%d", attempt, summary.get("added", 0))
                 return {"ok": True, "attempts": attempt, "summary": summary}
@@ -221,9 +239,9 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
             log.warning("[crypto backtest sync] attempt %d/%d failed: %s", attempt, MAX_ATTEMPTS, errors[-1])
 
         error = errors[-1][:500]
-        await asyncio.to_thread(_set_state, last_status="failed", last_error=error)
+        await asyncio.to_thread(_set_state, source, last_status="failed", last_error=error)
         lines = [
-            "Backtest import FAILED",
+            f"Backtest import FAILED ({ {'own': 'our strategies', 'old': 'old strategies', 'cryptox': 'CryptoX'}[source] })",
             f"Portfolio: {portfolio_id}",
             f"Dates: {start_date} → {end_date}",
             f"Trigger: {trigger}",
@@ -233,40 +251,90 @@ async def run_sync(*, trigger: str = "auto", start_date: Optional[str] = None, e
         return {"ok": False, "attempts": len(errors), "error": error}
 
 
-def _claim(day: str) -> bool:
+# ── Manual Sync button: every dataset, one after the other ─────────────────────
+_manual: dict[str, Any] = {"running": False, "current": None, "start_date": None, "finished_at": None, "results": {}}
+_manual_tasks: set = set()
+
+
+def manual_state() -> dict:
+    return {**_manual, "results": dict(_manual["results"])}
+
+
+async def _run_manual(start_date: str, who: str) -> None:
+    try:
+        for source in SYNCS:
+            _manual["current"] = source
+            while _run_lock.locked():  # let a running auto sync finish first
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+            try:
+                res = await run_sync(trigger=f"manual by {who}".strip(), start_date=start_date, source=source, replace=True)
+            except Exception as exc:  # noqa: BLE001 — the other datasets must still run
+                log.exception("[crypto backtest sync] manual %s crashed", source)
+                res = {"ok": False, "error": str(exc)}
+            _manual["results"][source] = {"ok": res["ok"], "error": res.get("error", "")}
+    finally:
+        _manual.update(running=False, current=None, finished_at=datetime.now(timezone.utc).isoformat())
+
+
+def start_manual_sync(start_date: Optional[str], who: str) -> bool:
+    """Start in the background; False if one is already running."""
+    if _manual["running"]:
+        return False
+    start_date = start_date or (now_ist() - timedelta(days=MANUAL_SYNC_DAYS)).strftime("%Y-%m-%d")
+    _manual.update(running=True, current="own", start_date=start_date, finished_at=None, results={})
+    task = asyncio.create_task(_run_manual(start_date, who))
+    _manual_tasks.add(task)
+    task.add_done_callback(_manual_tasks.discard)
+    return True
+
+
+def _claim(source: str, day: str) -> bool:
     """Exactly-once per IST day, even across restarts."""
+    sync_id = SYNCS[source][0]
     res = _coll().update_one(
-        {"_id": SYNC_ID, "last_run_date": {"$ne": day}},
+        {"_id": sync_id, "last_run_date": {"$ne": day}},
         {"$set": {"last_run_date": day}},
     )
     if res.matched_count:
         return True
     # first ever run: the settings doc may not exist yet
-    if not _coll().find_one({"_id": SYNC_ID}):
-        _coll().update_one({"_id": SYNC_ID}, {"$setOnInsert": {"last_run_date": day}}, upsert=True)
+    if not _coll().find_one({"_id": sync_id}):
+        _coll().update_one({"_id": sync_id}, {"$setOnInsert": {"last_run_date": day}}, upsert=True)
         return True
     return False
+
+
+def _is_empty(source: str) -> bool:
+    from api.routers import crypto_backtest as cb
+    return cb._last_date(cb._db(), source) is None
 
 
 async def sync_loop() -> None:
     """Daily at run_at (IST). Polls, so a restart after run_at still runs that day."""
     while True:
         await asyncio.sleep(LOOP_POLL_SECONDS)
-        try:
-            settings = await asyncio.to_thread(get_settings)
-            if not settings.get("enabled"):
-                continue
-            now = now_ist()
-            hh, mm = (int(x) for x in str(settings.get("run_at") or DEFAULT_RUN_AT).split(":"))
-            if now.time() < dtime(hh, mm):
-                continue
-            day = now.strftime("%Y-%m-%d")
-            if settings.get("last_run_date") == day:
-                continue
-            if not await asyncio.to_thread(_claim, day):
-                continue
-            await run_sync(trigger="auto")
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("[crypto backtest sync] loop cycle failed")
+        for source in SYNCS:
+            try:
+                settings = await asyncio.to_thread(get_settings, source)
+                if not settings.get("enabled"):
+                    continue
+                now = now_ist()
+                hh, mm = (int(x) for x in str(settings.get("run_at") or DEFAULT_RUN_AT).split(":"))
+                # a CryptoX tab with no data yet doesn't wait for run_at
+                first_fill = source == "cryptox" and await asyncio.to_thread(_is_empty, source)
+                if now.time() < dtime(hh, mm):
+                    # first import ahead of run_at: doesn't claim the day, so tonight's run still happens
+                    if first_fill and source not in _first_fill_tried:
+                        _first_fill_tried.add(source)
+                        await run_sync(trigger="first import", source=source)
+                    continue
+                day = now.strftime("%Y-%m-%d")
+                if settings.get("last_run_date") == day:
+                    continue
+                if not await asyncio.to_thread(_claim, source, day):
+                    continue
+                await run_sync(trigger="auto", source=source)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("[crypto backtest sync] %s loop cycle failed", source)

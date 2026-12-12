@@ -8,8 +8,11 @@ algo-admin's Investors page.
                                            investor, with the sub-admin each one belongs to)
   GET    /algo/investors/pnl-accounts    → every enabled crypto_pnl_accounts entry (id, name)
   GET    /algo/investors/algotest-brokers → the sub-admin's AlgoTest broker accounts (id, name)
-  POST   /algo/investors                 → create {name, mobile, password, pnl_account_id, algotest_broker_id}
-  PUT    /algo/investors/{id}            → update {name?, password?, pnl_account_id?, algotest_broker_id?, is_active?}
+  POST   /algo/investors                 → create {name, mobile, password, plan, pnl_account_id, algotest_broker_id}
+  PUT    /algo/investors/{id}            → update {name?, password?, plan?, pnl_account_id?, algotest_broker_id?, is_active?}
+
+  plan = "annual_return" (default; fixed yearly return — no PnL / AlgoTest account) or "profit_sharing"
+  (needs a PnL account, optionally an AlgoTest account). Logins created before plans existed are profit sharing.
   DELETE /algo/investors/{id}            → remove
 
   PnL / Delta API accounts (crypto_pnl_accounts — what PnL Analysis reads, and what an
@@ -54,6 +57,11 @@ from shared.db.mongo import get_mongo
 router = APIRouter(prefix="/algo/investors", tags=["investors"])
 
 ACCOUNTS_COLLECTION = "crypto_pnl_accounts"
+INVESTOR_PLANS = ("annual_return", "profit_sharing")
+
+
+def _plan_of(doc: dict) -> str:
+    return doc.get("plan") if doc.get("plan") in INVESTOR_PLANS else "profit_sharing"
 
 
 def _verified_user(authorization: Optional[str] = Header(None)) -> dict:
@@ -119,6 +127,7 @@ def _view(doc: dict, names: dict[str, str], owners: Optional[dict[str, dict[str,
         "id": str(doc["_id"]),
         "name": doc.get("name", ""),
         "mobile": doc.get("mobile", ""),
+        "plan": _plan_of(doc),
         "pnl_account_id": account_id,
         "pnl_account_name": names.get(account_id, ""),
         "algotest_broker_id": str(doc.get("algotest_broker_id") or ""),
@@ -135,13 +144,15 @@ class CreateInvestor(BaseModel):
     name: str
     mobile: str
     password: str
-    pnl_account_id: str
+    plan: str = "annual_return"
+    pnl_account_id: str = ""
     algotest_broker_id: str = ""
 
 
 class UpdateInvestor(BaseModel):
     name: Optional[str] = None
     password: Optional[str] = None
+    plan: Optional[str] = None
     pnl_account_id: Optional[str] = None
     algotest_broker_id: Optional[str] = None
     is_active: Optional[bool] = None
@@ -193,6 +204,11 @@ def create_investor(payload: CreateInvestor, user: dict = Depends(_require_subad
     mobile = normalize_mobile(payload.mobile)
     if db[USERS_COLLECTION].find_one({"mobile": mobile}, {"_id": 1}):
         raise HTTPException(status_code=409, detail="This mobile number already has a login")
+    if payload.plan not in INVESTOR_PLANS:
+        raise HTTPException(status_code=400, detail="Plan must be annual return or profit sharing")
+    annual = payload.plan == "annual_return"
+    if not annual and not payload.pnl_account_id:
+        raise HTTPException(status_code=400, detail="A profit sharing investor needs a PnL account")
     doc = {
         "mobile": mobile,
         "country_code": "+91",
@@ -203,8 +219,9 @@ def create_investor(payload: CreateInvestor, user: dict = Depends(_require_subad
         "is_active": True,
         "role": "investor",
         "created_by": str(user["_id"]),
-        "pnl_account_id": _check_account(db, payload.pnl_account_id),
-        "algotest_broker_id": payload.algotest_broker_id.strip(),
+        "plan": payload.plan,
+        "pnl_account_id": "" if annual else _check_account(db, payload.pnl_account_id),
+        "algotest_broker_id": "" if annual else payload.algotest_broker_id.strip(),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     doc["_id"] = db[USERS_COLLECTION].insert_one(doc).inserted_id
@@ -224,10 +241,22 @@ def update_investor(investor_id: str, payload: UpdateInvestor, user: dict = Depe
         if len(payload.password) < 6:
             raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
         changes["password"] = hash_password(payload.password)
-    if payload.pnl_account_id is not None:
-        changes["pnl_account_id"] = _check_account(db, payload.pnl_account_id)
-    if payload.algotest_broker_id is not None:
-        changes["algotest_broker_id"] = payload.algotest_broker_id.strip()
+    plan = payload.plan if payload.plan is not None else _plan_of(doc)
+    if plan not in INVESTOR_PLANS:
+        raise HTTPException(status_code=400, detail="Plan must be annual return or profit sharing")
+    if payload.plan is not None:
+        changes["plan"] = plan
+    if plan == "annual_return":
+        # an annual return investor has no PnL / AlgoTest account
+        changes["pnl_account_id"] = ""
+        changes["algotest_broker_id"] = ""
+    else:
+        pnl = payload.pnl_account_id if payload.pnl_account_id is not None else str(doc.get("pnl_account_id") or "")
+        if not pnl:
+            raise HTTPException(status_code=400, detail="A profit sharing investor needs a PnL account")
+        changes["pnl_account_id"] = _check_account(db, pnl)
+        if payload.algotest_broker_id is not None:
+            changes["algotest_broker_id"] = payload.algotest_broker_id.strip()
     if payload.is_active is not None:
         changes["is_active"] = payload.is_active
     if changes:

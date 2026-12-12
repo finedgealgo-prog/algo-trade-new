@@ -9,7 +9,11 @@ Every day the team downloads the AlgoTest backtest response
 merged into Mongo: trades already stored are skipped, only new ones (the days after
 the last stored date) are added — so re-uploading the same or a longer file is safe.
 
-  GET  /crypto/backtest/data?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+Three separate datasets, picked with ?source= : "own" (default, our strategies),
+"old" (our previous strategy set) and "cryptox" (the AlgoTest CryptoX portfolio).
+Each has its own trades, config and sync.
+
+  GET  /crypto/backtest/data?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&source=own|old|cryptox
                                  → { status, results:[{item_id, status, results:{trade_wise_results}}],
                                      config:{name, usd_inr_rate, items}, first_date, last_date,
                                      start_date, end_date }
@@ -63,6 +67,13 @@ TRADES = "crypto_backtest_trades"
 CONFIG = "crypto_backtest_config"
 UPLOADS = "crypto_backtest_uploads"
 CONFIG_ID = "default"
+# source → (trades collection, config doc id, upload log collection)
+SOURCES = {
+    "own": (TRADES, CONFIG_ID, UPLOADS),
+    "old": ("crypto_old_backtest_trades", "old", "crypto_old_backtest_uploads"),
+    "cryptox": ("crypto_x_backtest_trades", "cryptox", "crypto_x_backtest_uploads"),
+}
+SOURCE_QUERY = Query("own", pattern="^(own|old|cryptox)$")
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 
 _indexes_ready = False
@@ -72,13 +83,14 @@ def _db():
     global _indexes_ready
     db = get_mongo().raw
     if not _indexes_ready:
-        db[TRADES].create_index(
-            [("item_id", ASCENDING), ("entry_date", ASCENDING), ("entry_secs", ASCENDING)],
-            unique=True,
-            name="trade_key",
-        )
-        db[TRADES].create_index([("entry_date", ASCENDING)], name="entry_date")
-        db[UPLOADS].create_index([("uploaded_at", ASCENDING)], name="uploaded_at")
+        for trades, _cfg_id, uploads in SOURCES.values():
+            db[trades].create_index(
+                [("item_id", ASCENDING), ("entry_date", ASCENDING), ("entry_secs", ASCENDING)],
+                unique=True,
+                name="trade_key",
+            )
+            db[trades].create_index([("entry_date", ASCENDING)], name="entry_date")
+            db[uploads].create_index([("uploaded_at", ASCENDING)], name="uploaded_at")
         _indexes_ready = True
     return db
 
@@ -136,71 +148,97 @@ def parse_algotest_response(payload: Any) -> dict[str, list[list]]:
 
 
 # ── merge ──────────────────────────────────────────────────────────────────────
-def _last_date(db) -> Optional[int]:
-    doc = db[TRADES].find_one({}, {"entry_date": 1}, sort=[("entry_date", -1)])
+def _last_date(db, source: str = "own") -> Optional[int]:
+    doc = db[SOURCES[source][0]].find_one({}, {"entry_date": 1}, sort=[("entry_date", -1)])
     return int(doc["entry_date"]) if doc else None
 
 
-def _first_date(db) -> Optional[int]:
-    doc = db[TRADES].find_one({}, {"entry_date": 1}, sort=[("entry_date", 1)])
+def _first_date(db, source: str = "own") -> Optional[int]:
+    doc = db[SOURCES[source][0]].find_one({}, {"entry_date": 1}, sort=[("entry_date", 1)])
     return int(doc["entry_date"]) if doc else None
 
 
-def ingest(db, by_item: dict[str, list[list]], *, mode: str = "append", filename: str = "", user: Optional[dict] = None) -> dict:
-    """Merge parsed trades into Mongo. append: insert only trades not already stored
+def _guess_ticker(rows: list[list]) -> str:
+    """BTC / ETH from the entry spot of the first trade (BTC trades far above 20,000)."""
+    try:
+        return "BTCUSD" if float(rows[0][2]) > 20000 else "ETHUSD"
+    except (IndexError, TypeError, ValueError):
+        return ""
+
+
+def ingest(db, by_item: dict[str, list[list]], *, mode: str = "append", filename: str = "", user: Optional[dict] = None, source: str = "own",
+           date_range: Optional[tuple[int, int]] = None) -> dict:
+    """date_range=(start, end) as YYYYMMDD, used with mode="range" (manual sync): stored trades
+    entered in that range are replaced by the new ones; trades outside it are kept.
+
+    Merge parsed trades into Mongo. append: insert only trades not already stored
     (unique key), so days after the last stored date get added. replace: wipe and reload."""
-    if mode not in ("append", "replace"):
-        raise ValueError("mode must be append or replace")
+    if mode not in ("append", "replace", "range"):
+        raise ValueError("mode must be append, replace or range")
+    if mode == "range":
+        if not date_range:
+            raise ValueError("date_range is required")
+        start, end = date_range
+        by_item = {i: [t for t in rows if start <= int(t[0]) <= end] for i, rows in by_item.items()}
+        if not any(by_item.values()):
+            raise ValueError("No trades came back for these dates, so the stored data was left as it is")
+    trades_coll, config_id, uploads_coll = SOURCES[source]
     now = datetime.now(timezone.utc)
-    last_before = _last_date(db)
+    last_before = _last_date(db, source)
 
     if mode == "replace":
-        db[TRADES].delete_many({})
+        db[trades_coll].delete_many({})
 
     ops = []
     for item_id, rows in by_item.items():
         for r in rows:
             key = {"item_id": item_id, "entry_date": int(r[0]), "entry_secs": int(r[1])}
-            ops.append(
-                UpdateOne(
-                    key,
-                    {"$setOnInsert": {**key, "exit_date": int(r[3]), "trade": r, "uploaded_at": now}},
-                    upsert=True,
-                )
-            )
+            doc = {**key, "exit_date": int(r[3]), "trade": r, "uploaded_at": now}
+            # range mode overwrites a stored trade; append leaves it untouched
+            ops.append(UpdateOne(key, {"$set" if mode == "range" else "$setOnInsert": doc}, upsert=True))
     added = 0
     added_dates: dict[int, int] = {}
     if ops:
         try:
-            res = db[TRADES].bulk_write(ops, ordered=False)
+            res = db[trades_coll].bulk_write(ops, ordered=False)
             added = int(res.upserted_count)
             upserted_ids = list((res.upserted_ids or {}).values())
         except BulkWriteError as exc:  # concurrent upload racing the same keys
+            if mode == "range":
+                raise  # don't delete anything after a partial write
             added = int(exc.details.get("nUpserted", 0))
             upserted_ids = [u["_id"] for u in exc.details.get("upserted", [])]
         if upserted_ids:
-            for doc in db[TRADES].find({"_id": {"$in": upserted_ids}}, {"entry_date": 1}):
+            for doc in db[trades_coll].find({"_id": {"$in": upserted_ids}}, {"entry_date": 1}):
                 d = int(doc["entry_date"])
                 added_dates[d] = added_dates.get(d, 0) + 1
 
+    removed = 0
+    if mode == "range":
+        # written first, deleted second, so the page never sees an empty range:
+        # whatever is in the range and wasn't just written no longer exists in the strategy
+        removed = db[trades_coll].delete_many(
+            {"entry_date": {"$gte": date_range[0], "$lte": date_range[1]}, "uploaded_at": {"$lt": now}}
+        ).deleted_count
+
     # make sure every uploaded strategy has a config entry (defaults: on, 1×, every day)
-    cfg = db[CONFIG].find_one({"_id": CONFIG_ID}) or {"_id": CONFIG_ID, "name": "", "usd_inr_rate": 85, "items": []}
+    cfg = db[CONFIG].find_one({"_id": config_id}) or {"_id": config_id, "name": "", "usd_inr_rate": 85, "items": []}
     known = {str(i.get("item_id")) for i in cfg.get("items", [])}
     new_items = [
         {
             "item_id": iid,
-            "name": iid,
-            "ticker": "",
+            # CryptoX doesn't expose strategy names → numbered, ticker read off the spot price
+            "name": f"CryptoX {len(known) + n}" if source == "cryptox" else iid,
+            "ticker": _guess_ticker(by_item[iid]) if source == "cryptox" else "",
             "checked": True,
             "multiplier": 1,
             "weekdays": {d: True for d in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")},
         }
-        for iid in by_item
-        if iid not in known
+        for n, iid in enumerate((i for i in by_item if i not in known), start=1)
     ]
     if new_items:
         cfg["items"] = list(cfg.get("items", [])) + new_items
-        db[CONFIG].replace_one({"_id": CONFIG_ID}, cfg, upsert=True)
+        db[CONFIG].replace_one({"_id": config_id}, cfg, upsert=True)
 
     total_rows = sum(len(v) for v in by_item.values())
     summary = {
@@ -209,15 +247,16 @@ def ingest(db, by_item: dict[str, list[list]], *, mode: str = "append", filename
         "strategies": len(by_item),
         "rows_in_file": total_rows,
         "added": added,
-        "skipped": total_rows - added,
+        "skipped": total_rows - added,  # in range mode these were overwritten
+        "removed": removed,
         "last_date_before": _iso(last_before),
-        "last_date_after": _iso(_last_date(db)),
+        "last_date_after": _iso(_last_date(db, source)),
         "dates_added": [{"date": _iso(d), "trades": n} for d, n in sorted(added_dates.items())],
         "new_strategies": [i["item_id"] for i in new_items],
         "uploaded_at": now.isoformat(),
         "uploaded_by": str((user or {}).get("name") or (user or {}).get("mobile") or ""),
     }
-    db[UPLOADS].insert_one({**summary, "uploaded_at": now})
+    db[uploads_coll].insert_one({**summary, "uploaded_at": now})
     log.info("[crypto backtest] %s %s: +%d trades (skipped %d), last %s → %s",
              mode, filename, added, summary["skipped"], summary["last_date_before"], summary["last_date_after"])
     return summary
@@ -239,9 +278,11 @@ def get_data(
     start_date: Optional[str] = Query(None, description="inclusive, YYYY-MM-DD (entry date)"),
     end_date: Optional[str] = Query(None, description="inclusive, YYYY-MM-DD (entry date)"),
     include_trades: bool = Query(True, description="false → strategy list + date range only (page load)"),
+    source: str = SOURCE_QUERY,
     user: dict = Depends(get_current_user),
 ) -> dict:
     db = _db()
+    trades_coll, config_id, _uploads = SOURCES[source]
     start, end = _parse_day(start_date, "start_date"), _parse_day(end_date, "end_date")
     if start and end and start > end:
         raise HTTPException(status_code=400, detail="start_date is after end_date")
@@ -250,20 +291,20 @@ def get_data(
         q["entry_date"] = {**({"$gte": start} if start else {}), **({"$lte": end} if end else {})}
 
     by_item: dict[str, list] = {}
-    for doc in ([] if not include_trades else db[TRADES].find(q, {"_id": 0, "item_id": 1, "trade": 1}).sort(
+    for doc in ([] if not include_trades else db[trades_coll].find(q, {"_id": 0, "item_id": 1, "trade": 1}).sort(
         [("item_id", 1), ("entry_date", 1), ("entry_secs", 1)]
     )):
         by_item.setdefault(doc["item_id"], []).append(doc["trade"])
-    cfg = db[CONFIG].find_one({"_id": CONFIG_ID}, {"_id": 0}) or {"name": "", "usd_inr_rate": 85, "items": []}
+    cfg = db[CONFIG].find_one({"_id": config_id}, {"_id": 0}) or {"name": "", "usd_inr_rate": 85, "items": []}
     # Strategy list (and "Strategy N" numbering) is built from everything stored, not just
     # the chosen range, so the list and numbering never shift when the dates change.
     # Order: AlgoTest's config order first, then anything else.
-    stored = {str(i) for i in db[TRADES].distinct("item_id")}
+    stored = {str(i) for i in db[trades_coll].distinct("item_id")}
     order = [str(i.get("item_id")) for i in cfg.get("items", [])]
     ids = [i for i in order if i in stored] + sorted(i for i in stored if i not in set(order))
     for iid in ids:
         by_item.setdefault(iid, [])
-    first, last = _iso(_first_date(db)), _iso(_last_date(db))
+    first, last = _iso(_first_date(db, source)), _iso(_last_date(db, source))
     applied = {"start_date": _iso(start) or first, "end_date": _iso(end) or last}
 
     if _can_see_details(user):
@@ -288,7 +329,7 @@ def get_data(
         items.append(
             {
                 "item_id": alias[iid],
-                "name": f"Strategy {n}",
+                "name": f"CryptoX {n}" if source == "cryptox" else f"Strategy {n}",
                 "ticker": c.get("ticker", ""),
                 "checked": c.get("checked", True),
                 "multiplier": c.get("multiplier", 1),
@@ -390,34 +431,59 @@ def _sync_public(s: dict) -> dict:
 
 
 @router.get("/sync")
-def get_sync(user: dict = Depends(_require_subadmin)) -> dict:
+def get_sync(source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
     from services import crypto_backtest_sync
-    return _sync_public(crypto_backtest_sync.get_settings())
+    return _sync_public(crypto_backtest_sync.get_settings(source))
 
 
 @router.put("/sync/config")
-def put_sync_config(body: SyncConfigBody, user: dict = Depends(_require_subadmin)) -> dict:
+def put_sync_config(body: SyncConfigBody, source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
     from services import crypto_backtest_sync
     try:
         return _sync_public(crypto_backtest_sync.save_settings(
-            portfolio_id=body.portfolio_id, enabled=body.enabled, run_at=body.run_at))
+            portfolio_id=body.portfolio_id, enabled=body.enabled, run_at=body.run_at, source=source))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class SyncAllBody(BaseModel):
+    start_date: Optional[str] = None  # default: one year back
+
+
+@router.get("/sync/all")
+def get_manual_sync(user: dict = Depends(_require_subadmin)) -> dict:
+    from services import crypto_backtest_sync
+    return crypto_backtest_sync.manual_state()
+
+
+@router.post("/sync/all")
+async def run_manual_sync(body: Optional[SyncAllBody] = None, user: dict = Depends(_require_subadmin)) -> dict:
+    """Manual Sync button: re-backtests our strategies, the old ones, then CryptoX, from start_date
+    to today and replaces the stored data for those dates. Runs in the background — poll GET /sync/all."""
+    from services import crypto_backtest_sync
+    start = _iso(_parse_day(body.start_date if body else None, "start_date"))
+    if start and start > crypto_backtest_sync.now_ist().strftime("%Y-%m-%d"):
+        raise HTTPException(status_code=400, detail="Start date is in the future")
+    who = str(user.get("name") or user.get("mobile") or "")
+    if not crypto_backtest_sync.start_manual_sync(start, who):
+        raise HTTPException(status_code=409, detail="A manual sync is already running")
+    return crypto_backtest_sync.manual_state()
+
+
 @router.post("/sync/run")
-async def run_sync_now(body: Optional[SyncRunBody] = None, user: dict = Depends(_require_subadmin)) -> dict:
+async def run_sync_now(body: Optional[SyncRunBody] = None, source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
     """Starts a sync in the background (it can take minutes) — poll GET /sync for the result."""
     import asyncio
 
     from services import crypto_backtest_sync
-    if crypto_backtest_sync._run_lock.locked():
+    if crypto_backtest_sync._run_lock.locked():  # one AlgoTest backtest at a time, either source
         raise HTTPException(status_code=409, detail="A sync is already running")
     body = body or SyncRunBody()
     start = _iso(_parse_day(body.start_date, "start_date"))
     end = _iso(_parse_day(body.end_date, "end_date"))
     task = asyncio.create_task(crypto_backtest_sync.run_sync(
-        trigger=f"manual by {user.get('name') or user.get('mobile') or ''}".strip(), start_date=start, end_date=end))
+        trigger=f"manual by {user.get('name') or user.get('mobile') or ''}".strip(), start_date=start, end_date=end,
+        source=source))
     _sync_tasks.add(task)
     task.add_done_callback(_sync_tasks.discard)
     return {"started": True}

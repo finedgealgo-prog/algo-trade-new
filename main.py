@@ -55,12 +55,15 @@ from api.routers import flattrade_oauth as flattrade_oauth_router
 from api.routers import crypto_straddle as crypto_straddle_router
 from api.routers import crypto_pnl as crypto_pnl_router
 from api.routers import investors as investors_router
+from api.routers import app_menus as app_menus_router
+from api.routers import investor_ledger as investor_ledger_router
 from api.routers import straddle_alert as straddle_alert_router
 from api.routers import runtime_risk as runtime_risk_router
 from api.routers import auto_activation as auto_activation_router
 from api.routers import stock_history as stock_history_router
 from api.routers import algotest as algotest_router
 from api.routers import crypto_backtest as crypto_backtest_router
+from api.routers import strategy_scan as strategy_scan_router
 from api.live_broadcast import broadcast_tick_update, refresh_legacy_open_tokens
 from orders.live_executor import LiveOrderExecutor
 from orders.order_engine import OrderEngine
@@ -102,6 +105,8 @@ app.include_router(flattrade_oauth_router.router)
 app.include_router(crypto_straddle_router.router)
 app.include_router(crypto_pnl_router.router)
 app.include_router(investors_router.router)
+app.include_router(app_menus_router.router)
+app.include_router(investor_ledger_router.router)
 app.include_router(straddle_alert_router.router)
 app.include_router(straddle_alert_router.monitor_router)
 app.include_router(runtime_risk_router.router)
@@ -109,6 +114,7 @@ app.include_router(auto_activation_router.router)
 app.include_router(stock_history_router.router)
 app.include_router(algotest_router.router)
 app.include_router(crypto_backtest_router.router)
+app.include_router(strategy_scan_router.router)
 
 settings = get_settings()
 tick_client = TickClient(settings.websocket_base_url, get_ltp_cache())
@@ -981,6 +987,8 @@ async def on_startup() -> None:
     _background_tasks.append(asyncio.create_task(algotest_risk.risk_loop(), name="algotest_risk"))
     from services import crypto_backtest_sync
     _background_tasks.append(asyncio.create_task(crypto_backtest_sync.sync_loop(), name="crypto_backtest_sync"))
+    from services import scan_queue  # queued Crypto → Strategy backtests: one per AlgoTest account at a time
+    _background_tasks.append(asyncio.create_task(scan_queue.run_forever(), name="strategy_scan_queue"))
     _background_tasks.append(asyncio.create_task(asyncio.to_thread(legacy_api.legacy_startup), name="legacy_startup"))
     straddle_alert.start_loop()
     tick_client.start()

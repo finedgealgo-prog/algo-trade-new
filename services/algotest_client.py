@@ -206,14 +206,14 @@ async def _ensure_session(user_id: str) -> dict:
     return doc
 
 
-async def request(user_id: str, method: str, path: str, *, params: Optional[dict] = None, json_body: Any = None, _retry: bool = True) -> Any:
+async def request(user_id: str, method: str, path: str, *, params: Optional[dict] = None, json_body: Any = None, timeout: float = 20.0, _retry: bool = True) -> Any:
     doc = await _ensure_session(user_id)
     cookies: dict[str, str] = doc.get("cookies") or {}
     headers = dict(_BROWSER_HEADERS)
     headers["x-csrf-token-access"] = doc.get("csrf") or cookies.get("csrf_access_token", "")
     headers["cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     url = f"{BACKEND_URL}/{path.lstrip('/')}"
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         try:
             resp = await client.request(method, url, params=params, json=json_body, headers=headers)
         except httpx.HTTPError as exc:
@@ -224,7 +224,7 @@ async def request(user_id: str, method: str, path: str, *, params: Optional[dict
     if resp.status_code in (401, 422) and _retry and doc.get("phone") and doc.get("password"):
         log.info("[algotest] %s %s -> %s, re-login", method, path, resp.status_code)
         await login(user_id)
-        return await request(user_id, method, path, params=params, json_body=json_body, _retry=False)
+        return await request(user_id, method, path, params=params, json_body=json_body, timeout=timeout, _retry=False)
 
     if resp.status_code >= 400:
         try:
