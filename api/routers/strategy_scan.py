@@ -9,6 +9,7 @@ Logic and rate-limit safety: services/strategy_time_scan.py.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -362,6 +363,84 @@ async def put_qty(body: QtyBody, uid: str = Depends(_uid)) -> dict:
             qty[key] = float(value)
     scan._db()["strategy_scan_prefs"].update_one({"_id": uid}, {"$set": {"qty": qty}}, upsert=True)
     return {"qty": qty}
+
+
+# ── Top performers: saved sets (name + chosen days + ticked entry times with their qty) ──
+class SnapshotBody(BaseModel):
+    name: str
+    days: list[str]
+    top: int = 20
+    metrics: list[str] = []
+    picks: list[str]  # ticked entry times (jobId|time|day)
+    qty: dict[str, float] = {}  # qty of those entry times
+    kind: str = "top"  # "top" (Top performers) or "combine" (Day-wise combine)
+    jobs: list[str] = []  # combine: ticked backtest cards
+    time_from: str = ""  # combine: entry-time window
+    time_to: str = ""
+
+
+def _snap_clean(body: SnapshotBody) -> dict:
+    name = body.name.strip()[:80]
+    if not name:
+        raise HTTPException(status_code=400, detail="Name is required")
+    picks = sorted({p[:120] for p in body.picks if p})[:5000]
+    return {
+        "name": name,
+        "days": [d[:12] for d in body.days][:7],
+        "top": max(1, min(body.top, 200)),
+        "metrics": [m[:30] for m in body.metrics][:10],
+        "picks": picks,
+        "kind": "combine" if body.kind == "combine" else "top",
+        "jobs": [j[:40] for j in body.jobs][:500],
+        "time_from": body.time_from[:5],
+        "time_to": body.time_to[:5],
+        "qty": {k[:120]: float(v) for k, v in body.qty.items() if k in picks and 0 <= v <= 100000},
+    }
+
+
+def _snap_out(d: dict) -> dict:
+    d = {k: v for k, v in d.items() if k != "user_id"}
+    d["_id"] = str(d["_id"])
+    return d
+
+
+@router.get("/snapshots")
+async def list_snapshots(kind: str = "top", uid: str = Depends(_uid)) -> dict:
+    q: dict = {"user_id": uid}
+    q["kind"] = "combine" if kind == "combine" else {"$ne": "combine"}
+    docs = scan._db()["strategy_scan_snapshots"].find(q).sort("updated_at", -1)
+    return {"snapshots": [_snap_out(d) for d in docs]}
+
+
+@router.post("/snapshots")
+async def create_snapshot(body: SnapshotBody, uid: str = Depends(_uid)) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {**_snap_clean(body), "user_id": uid, "created_at": now, "updated_at": now}
+    doc["_id"] = scan._db()["strategy_scan_snapshots"].insert_one(doc).inserted_id
+    return _snap_out(doc)
+
+
+@router.put("/snapshots/{snap_id}")
+async def update_snapshot(snap_id: str, body: SnapshotBody, uid: str = Depends(_uid)) -> dict:
+    try:
+        oid = ObjectId(snap_id)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=404, detail="Not found")
+    doc = {**_snap_clean(body), "updated_at": datetime.now(timezone.utc).isoformat()}
+    res = scan._db()["strategy_scan_snapshots"].find_one_and_update({"_id": oid, "user_id": uid}, {"$set": doc}, return_document=True)
+    if not res:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _snap_out(res)
+
+
+@router.delete("/snapshots/{snap_id}")
+async def delete_snapshot(snap_id: str, uid: str = Depends(_uid)) -> dict:
+    try:
+        oid = ObjectId(snap_id)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=404, detail="Not found")
+    scan._db()["strategy_scan_snapshots"].delete_one({"_id": oid, "user_id": uid})
+    return {"ok": True}
 
 
 # ── AlgoTest import (Top performers → Portfolio Settings) — only the user's own (primary) AlgoTest login ──
