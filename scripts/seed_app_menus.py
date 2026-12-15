@@ -133,7 +133,7 @@ add(top("broker-setup", "Broker Setup", "PlugZap", "/broker-setup", 50, USERISH)
 
 # ── finEdge Scanner ─────────────────────────────────────────────────────────────────────────────
 # investors: the group needs the scanner switch (global + their own); EOD Score / Portfolio need their own flag
-add(group("scanner", "finEdge Scanner", "ScanSearch", 60, ["subadmin", "user", "investor"],
+add(group("scanner", "finEdge Scanner", "ScanSearch", 60, ["admin", "subadmin", "user", "investor"],
           conditions=[{"roles": ["investor"], "source": "scanner_access", "key": "menu_enabled", "equals": True}]))
 ext([
     item("scanner", "eod-score", "EOD Score", "/scanner/eod-score", 10, ["subadmin", "user", "investor"],
@@ -147,6 +147,7 @@ ext([
     item("scanner", "multi-strategy", "Multi Strategy", "/scanner/multi-strategy", 50, USERISH),
     item("scanner", "combained-backtest", "Combained Backtest", "/scanner/combained-backtest", 60, USERISH),
     item("scanner", "fundamentals", "Fundamentals", "/scanner/fundamentals", 70, USERISH),
+    item("scanner", "sync-status", "Sync Status", "/scanner/sync-status", 80, MGR),
 ])
 
 # ── Signal ──────────────────────────────────────────────────────────────────────────────────────
