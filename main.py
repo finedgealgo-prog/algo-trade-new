@@ -54,6 +54,7 @@ from api.routers import kite_oauth as kite_oauth_router
 from api.routers import flattrade_oauth as flattrade_oauth_router
 from api.routers import crypto_straddle as crypto_straddle_router
 from api.routers import crypto_pnl as crypto_pnl_router
+from api.routers import crypto_daily_report as crypto_daily_report_router
 from api.routers import investors as investors_router
 from api.routers import app_menus as app_menus_router
 from api.routers import investor_ledger as investor_ledger_router
@@ -104,6 +105,7 @@ app.include_router(kite_oauth_router.router)
 app.include_router(flattrade_oauth_router.router)
 app.include_router(crypto_straddle_router.router)
 app.include_router(crypto_pnl_router.router)
+app.include_router(crypto_daily_report_router.router)
 app.include_router(investors_router.router)
 app.include_router(app_menus_router.router)
 app.include_router(investor_ledger_router.router)
