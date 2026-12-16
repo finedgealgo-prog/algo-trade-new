@@ -131,7 +131,7 @@ def logout(forget_credentials: bool = False, user: dict = Depends(_no_investor))
 
 
 @router.get("/positions")
-async def positions(environment: Environment = "live", refresh: bool = False, user: dict = Depends(get_current_user)) -> dict:
+async def positions(environment: Environment = "live", refresh: bool = False, window: bool = False, user: dict = Depends(get_current_user)) -> dict:
     """Position data from AlgoTest, re-fetched when the cache is older than
     ~10s (the page polls every 10s; the risk loop shares the same cache) —
     live prices come from /algo/ws/update, not from here.
@@ -141,7 +141,18 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
     if entry.get("error") and not entry.get("executions"):
         raise HTTPException(status_code=entry.get("status_code", 502), detail=entry["error"])
     brokers = await algotest_risk.broker_names(uid)
-    all_views = [algotest_risk.execution_view(ex, environment, brokers) for ex in entry.get("executions", [])]
+    raw = entry.get("executions", [])
+    window_info = None
+    hist_ids: set[str] = set()
+    if window:
+        # "Session" tab: AlgoTest's list + executions it already dropped
+        # (exited after midnight), for 5:30 PM IST -> next 5:30 PM IST
+        raw, hist, w_start, w_end = algotest_risk.session_executions(uid, environment, raw)
+        hist_ids = {str(ex.get("_id") or ex.get("id") or "") for ex in hist}
+        window_info = {"start": w_start.isoformat(), "end": w_end.isoformat(), "from_history": len(hist_ids)}
+    all_views = [algotest_risk.execution_view(ex, environment, brokers) for ex in raw]
+    for v in all_views:
+        v["from_history"] = v["id"] in hist_ids
     # archived (closed, hidden by the user) strategies: not listed, not in any MTM
     executions = algotest_risk.without_archived(uid, environment, all_views)
     risks = algotest_risk.rules_for(uid, environment)
@@ -176,6 +187,7 @@ async def positions(environment: Environment = "live", refresh: bool = False, us
         "executions": executions,
         "total_mtm": round(sum(v["mtm"] for v in executions), 2),
         "archived_count": archived_count,
+        "window": window_info,
         # "<scope>:<target_id>" -> rule  (scope all -> "all:all")
         "risks": risks,
     }
