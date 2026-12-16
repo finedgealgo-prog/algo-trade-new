@@ -39,7 +39,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from api import live_broadcast
@@ -317,6 +318,10 @@ async def get_executions(user_id: str, environment: str, max_age: float = POSITI
             entry = {"ts": time.monotonic(), "fetched_at": _now_iso(), "executions": executions, "error": ""}
             _fetch_failures[ck] = 0
             _track_feed_tokens(user_id, environment, executions)
+            try:
+                _remember_executions(user_id, environment, executions)
+            except Exception:
+                log.exception("[algotest risk] history save failed %s/%s", user_id, environment)
         except algotest_client.AlgoTestError as exc:
             _fetch_failures[ck] = _fetch_failures.get(ck, 0) + 1
             prev = _cache.get(ck) or {}
@@ -339,6 +344,94 @@ def risk_config(settings: dict):
         cfg.target_enabled = True
         cfg.target_amount = target
     return cfg
+
+
+# ── execution history + "session window" ─────────────────────────────────
+# AlgoTest drops a strategy from /executions once it exited on a previous
+# calendar day (a trade entered 9:30 PM and stopped out 2 AM vanishes at
+# 12 AM), so its loss disappears from the page. Every execution we poll is
+# therefore kept (last seen state) in HISTORY_COLLECTION; the page's
+# "Session" tab merges AlgoTest's live list with that history for the
+# crypto session day: 5:30 PM IST -> next 5:30 PM IST.
+HISTORY_COLLECTION = "algotest_exec_history"
+SESSION_START_HOUR, SESSION_START_MINUTE = 17, 30
+HISTORY_KEEP_DAYS = 10
+_IST = timezone(timedelta(hours=5, minutes=30))
+_history_digest: dict[str, str] = {}      # history _id -> digest of last stored doc
+
+
+def _history_coll():
+    return get_mongo().raw[HISTORY_COLLECTION]
+
+
+def _remember_executions(user_id: str, environment: str, executions: list[dict]) -> None:
+    """Upsert each polled execution (only when it changed since last write)."""
+    now = _now_iso()
+    for ex in executions:
+        ex_id = str(ex.get("_id") or ex.get("id") or "")
+        if not ex_id:
+            continue
+        hid = f"{user_id}:{environment}:{ex_id}"
+        digest = json.dumps(ex, sort_keys=True, default=str)
+        if _history_digest.get(hid) == digest:
+            continue
+        _history_coll().update_one(
+            {"_id": hid},
+            {"$set": {"user_id": user_id, "environment": environment, "execution_id": ex_id,
+                      "execution": json.loads(digest), "last_seen": now},
+             "$setOnInsert": {"first_seen": now}},
+            upsert=True)
+        _history_digest[hid] = digest
+
+
+def session_window(now: Optional[datetime] = None) -> tuple[datetime, datetime]:
+    """Current crypto session day in IST: [17:30 yesterday|today, +24h)."""
+    now = (now or datetime.now(_IST)).astimezone(_IST)
+    start = now.replace(hour=SESSION_START_HOUR, minute=SESSION_START_MINUTE, second=0, microsecond=0)
+    if now < start:
+        start -= timedelta(days=1)
+    return start, start + timedelta(days=1)
+
+
+def _parse_ist(value) -> Optional[datetime]:
+    """AlgoTest timestamps are IST wall-clock with no zone marker."""
+    if not value:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(float(value), _IST)
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T", 1))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=_IST) if dt.tzinfo is None else dt.astimezone(_IST)
+
+
+def _touches_window(ex: dict, start: datetime, end: datetime) -> bool:
+    stamps = [ex.get("entry_time"), ex.get("exit_time")]
+    for leg in ex.get("legs") or []:
+        if isinstance(leg, dict):
+            for t in (leg.get("entry_trade"), leg.get("exit_trade")):
+                if isinstance(t, dict):
+                    stamps += [t.get("traded_timestamp"), t.get("exchange_timestamp")]
+    return any((dt := _parse_ist(x)) is not None and start <= dt < end for x in stamps)
+
+
+def session_executions(user_id: str, environment: str, live: list[dict]) -> tuple[list[dict], list[dict], datetime, datetime]:
+    """(raw executions for the session window, ids that only come from history)."""
+    start, end = session_window()
+    live_ids = {str(ex.get("_id") or ex.get("id") or "") for ex in live}
+    out = [ex for ex in live
+           if ex.get("active_on_server") or _touches_window(ex, start, end)]
+    from_history: list[dict] = []
+    cutoff = (datetime.now(_IST) - timedelta(days=HISTORY_KEEP_DAYS)).isoformat()
+    for doc in _history_coll().find({"user_id": user_id, "environment": environment, "last_seen": {"$gte": cutoff}}):
+        ex = doc.get("execution") or {}
+        if doc.get("execution_id") in live_ids or not _touches_window(ex, start, end):
+            continue
+        # gone from AlgoTest: whatever it last showed is final (not "running")
+        ex = {**ex, "active_on_server": False}
+        from_history.append(ex)
+    return out + from_history, from_history, start, end
 
 
 def _archive_coll():
@@ -734,9 +827,19 @@ async def _square_off(rule: dict, open_views: list[dict], decision: RiskDecision
     ], _ref(rule))
 
 
-async def _evaluate(rule: dict, views: list[dict]) -> None:
+async def _evaluate(rule: dict, views: list[dict], window_start: Optional[datetime] = None) -> None:
     if rule.get("status") != "ACTIVE":
         return
+    # new session day (5:30 PM IST): MTM restarts from the new window, so the
+    # trail peak / floor of the previous session no longer applies
+    ws = window_start.isoformat() if window_start else ""
+    if ws and rule.get("window_start") not in (None, ws):
+        rule["peak_pnl"], rule["current_floor"], rule["trailing_activated"] = 0.0, 0.0, False
+        _persist(rule, ["peak_pnl", "current_floor", "trailing_activated"])
+        _peak_windows.pop(rule["_id"], None)
+    if ws and rule.get("window_start") != ws:
+        rule["window_start"] = ws
+        _persist(rule, ["window_start"])
     if rule.get("square_off_attempts") and time.monotonic() - rule.get("last_attempt_ts", 0) < RETRY_SQUARE_OFF_SECONDS:
         return
     scoped = [v for v in views if _in_scope(v, rule["scope"], rule["target_id"])]
@@ -814,7 +917,15 @@ async def _tick() -> None:
             _outage_alerted.discard((user_id, env))
             _notify("ALGOTEST_MONITOR_UP", [f"✅ {env_label}: AlgoTest positions fetch OK again — SL / Trail SL monitoring resumed"],
                     f"{env}:monitor")
-        views = without_archived(user_id, env, [execution_view(ex, env) for ex in entry["executions"]])
+        # Risk MTM = the whole session (5:30 PM -> 5:30 PM IST) including
+        # strategies AlgoTest already dropped from its list after midnight —
+        # otherwise their realized loss vanishes and SL / trail SL never fires.
+        try:
+            session_raw, _hist, w_start, _w_end = session_executions(user_id, env, entry["executions"])
+        except Exception:
+            log.exception("[algotest risk] session merge failed %s/%s, using AlgoTest list only", user_id, env)
+            session_raw, w_start = entry["executions"], None
+        views = without_archived(user_id, env, [execution_view(ex, env) for ex in session_raw])
         if time.monotonic() - _snapshot_saved_at.get((user_id, env), 0.0) >= POSITIONS_POLL_SECONDS:
             _snapshot_saved_at[(user_id, env)] = time.monotonic()
             try:
@@ -823,7 +934,7 @@ async def _tick() -> None:
                 log.exception("[algotest risk] snapshot save failed %s/%s", user_id, env)
         for rule in rules:
             try:
-                await _evaluate(rule, views)
+                await _evaluate(rule, views, w_start)
             except Exception:
                 log.exception("[algotest risk] evaluate failed %s", rule.get("_id"))
 
