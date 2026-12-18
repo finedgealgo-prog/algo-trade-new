@@ -12,9 +12,10 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from api.routers.investors import _verified_user
 from risk import sl_tp_engine
 from runtime.broker_runtime import BrokerRuntime
 from runtime.leg_runtime import LegRuntime
@@ -24,6 +25,13 @@ from shared.auth.service import USERS_COLLECTION, public_user
 from shared.db.mongo import get_mongo
 
 router = APIRouter(prefix="/algo/admin", tags=["admin"])
+
+
+def _admin_only(user: dict = Depends(_verified_user)) -> dict:
+    """The user list holds everyone's mobile + email: admins only (this route used to be open)."""
+    if not user.get("is_admin"):
+        raise HTTPException(status_code=403, detail="Only an admin can list users")
+    return user
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -44,7 +52,7 @@ class DebugLegRequest(BaseModel):
 
 
 @router.get("/users")
-def list_users(q: str = "") -> dict:
+def list_users(q: str = "", admin: dict = Depends(_admin_only)) -> dict:
     mongo = get_mongo()
     query: dict = {}
     if q:

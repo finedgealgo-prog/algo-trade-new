@@ -16,6 +16,7 @@ Run (from algo-2_0/algo.trade/):
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 from datetime import datetime, timedelta, timezone
 
@@ -57,6 +58,7 @@ from api.routers import crypto_pnl as crypto_pnl_router
 from api.routers import crypto_daily_report as crypto_daily_report_router
 from api.routers import investors as investors_router
 from api.routers import app_menus as app_menus_router
+from api.routers import admin_users as admin_users_router
 from api.routers import investor_ledger as investor_ledger_router
 from api.routers import straddle_alert as straddle_alert_router
 from api.routers import runtime_risk as runtime_risk_router
@@ -84,8 +86,11 @@ app = FastAPI(title="algo-trade-2_0")
 # page. Tighten this (explicit origin allowlist) before any real deployment;
 # wide open is fine for a local-only dev service with no real money at risk
 # (VirtualBrokerAdapter, see orders/order_engine.py).
+# CORS_ALLOW_ORIGINS (comma separated) pins the browser origins allowed to call this API.
+# Unset => "*" (dev convenience only — set it on any real deployment).
+_cors_origins = [o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "").split(",") if o.strip()] or ["*"]
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    CORSMiddleware, allow_origins=_cors_origins, allow_methods=["*"], allow_headers=["*"],
 )
 
 app.include_router(auth_router.router)
@@ -108,6 +113,7 @@ app.include_router(crypto_pnl_router.router)
 app.include_router(crypto_daily_report_router.router)
 app.include_router(investors_router.router)
 app.include_router(app_menus_router.router)
+app.include_router(admin_users_router.router)
 app.include_router(investor_ledger_router.router)
 app.include_router(straddle_alert_router.router)
 app.include_router(straddle_alert_router.monitor_router)

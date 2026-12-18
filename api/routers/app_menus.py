@@ -37,7 +37,7 @@ router = APIRouter(prefix="/algo/menus", tags=["menus"])
 
 COLLECTION = "app_menus"
 SETTINGS_COLLECTION = "app_menu_settings"   # {_id: role, landing_key}
-ROLES = ("admin", "subadmin", "user", "investor_annual_return", "investor_profit_sharing")
+ROLES = ("admin", "subadmin", "user_free", "user", "investor_annual_return", "investor_profit_sharing")
 OPEN_IN = ("self", "new_tab")
 MAX_DEPTH = 4  # main menu + 3 levels of submenus
 
@@ -174,7 +174,28 @@ def menu_role_of(user: dict) -> str:
     if role == "investor":
         # logins created before plans existed are profit sharing (same as investors.py)
         return "investor_annual_return" if user.get("plan") == "annual_return" else "investor_profit_sharing"
-    return "user"
+    # plain user: no active paid plan -> the one shared "free user" menu; buying a plan moves them to "user"
+    return "user" if _has_paid_plan(str(user.get("_id") or "")) else "user_free"
+
+
+def _has_paid_plan(user_id: str) -> bool:
+    """True if the user has an active, unexpired paid plan in ANY product (simulator / terminal / scanner /
+    signal / algo-trade). The system-created Free rows (reference_by == system_free) never count."""
+    if not user_id:
+        return False
+    db = get_mongo().raw
+    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()   # ISO strings compare in time order
+    live = {"$or": [{"expires_at": None}, {"expires_at": {"$exists": False}}, {"expires_at": {"$gt": now}}]}
+    paid = {"reference_by": {"$ne": "system_free"}}
+    checks = (
+        ("sim_user_subscriptions", {"status": 1}),                      # simulator / crypto plans (1 = active)
+        ("user_subscriptions", {"status": "active"}),                   # terminal / scanner / signal / all-access
+        ("algotrade_user_subscriptions", {"status": "active"}),         # algo-trade tiers
+    )
+    for coll, status in checks:
+        if db[coll].find_one({"user_id": user_id, **status, **paid, "$and": [live]}, {"_id": 1}):
+            return True
+    return False
 
 
 @router.get("/me")
