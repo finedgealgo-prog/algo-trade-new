@@ -103,6 +103,7 @@ ext([item("simulator", "simulator", "Simulator", "/simulator/simulator", 10, USE
 # ── Crypto (investors only get Strategy Backtest; sub-admins also get Backtest Upload) ─────────
 add(group("crypto", "Crypto", "Bitcoin", 30, ["subadmin", "user", "investor"]))
 ext([item("crypto", "algo", "Algo", "/crypto/algo/strategy", 10, USERISH),
+     item("crypto", "chart", "Chart", "/crypto/chart", 15, USERISH),
      item("crypto", "simulator", "Simulator", "/simulator/crypto", 20, USERISH),
      item("crypto", "builder", "Builder", "/simulator/crypto", 30, USERISH),
      item("crypto", "backtest", "Backtest", "/simulator/crypto-backtest-new", 40, USERISH),
@@ -112,6 +113,7 @@ ext([item("crypto", "algo", "Algo", "/crypto/algo/strategy", 10, USERISH),
      item("crypto", "open-interest", "Open Interest", "/simulator/crypto-open-interest", 80, USERISH),
      item("crypto", "straddle-chart", "Straddle Chart", "/simulator/crypto-straddle-chart", 90, USERISH),
      item("crypto", "pnl-analysis", "PnL Analysis", "/crypto/pnl-analysis", 100, USERISH),
+     item("crypto", "daily-report", "Daily Report", "/crypto/daily-report", 105, USERISH),
      item("crypto", "strategy-backtest", "Strategy Backtest", "/crypto/strategy-backtest", 110, ["subadmin", "user", "investor"]),
      item("crypto", "strategy", "Strategy", "/crypto/strategy", 120, USERISH),
      item("crypto", "algotest-accounts", "AlgoTest Accounts", "/crypto/algotest-accounts", 130, USERISH),
