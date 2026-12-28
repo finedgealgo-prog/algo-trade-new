@@ -199,8 +199,18 @@ def normalize_strategy(strategy: dict) -> dict:
     s.setdefault("ReentryTimeRestriction", "None")
     s.setdefault("SkipInitialCandles", 0)
     s.setdefault("StopMonitoringTime", "None")
+    # a lazy (idle) leg's id IS its name: main legs point at it with NextLegRef (AlgoTest exports do the same)
+    for name, leg in (s.get("IdleLegConfigs") or {}).items():
+        leg["id"] = name
     for leg in [*(s.get("ListOfLegConfigs") or []), *(s.get("IdleLegConfigs") or {}).values()]:
         leg.setdefault("id", secrets.token_hex(4))
+        # AlgoTest's site sends a Lazy Leg re-entry as NextLegRef: [names] + ReentryWait (a bare string is "Bad Object")
+        for key in ("LegReentrySL", "LegReentryTP"):
+            node = leg.get(key)
+            if isinstance(node, dict) and node.get("Type") == "ReentryType.NextLeg" and isinstance(node.get("Value"), dict):
+                ref = node["Value"].get("NextLegRef")
+                node["Value"]["NextLegRef"] = [ref] if isinstance(ref, str) else list(ref or [])
+                node["Value"].setdefault("ReentryWait", 0)
         if (leg.get("LegRangeBreakout") or {}).get("Type") == "RangeBreakoutType.None":
             leg.pop("LegRangeBreakout")
         _algotest_off_shapes(leg)

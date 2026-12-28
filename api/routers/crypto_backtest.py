@@ -71,9 +71,12 @@ CONFIG_ID = "default"
 SOURCES = {
     "own": (TRADES, CONFIG_ID, UPLOADS),
     "old": ("crypto_old_backtest_trades", "old", "crypto_old_backtest_uploads"),
+    "new": ("crypto_new_backtest_trades", "new", "crypto_new_backtest_uploads"),
     "cryptox": ("crypto_x_backtest_trades", "cryptox", "crypto_x_backtest_uploads"),
+    "old2": ("crypto_old2_backtest_trades", "old2", "crypto_old2_backtest_uploads"),  # the FinEdge set before final-btc-top-performance-all-day
+    "acomb": ("crypto_acomb_backtest_trades", "acomb", "crypto_acomb_backtest_uploads"),  # 2nd portfolio of AlgoTest combined
 }
-SOURCE_QUERY = Query("own", pattern="^(own|old|cryptox)$")
+SOURCE_QUERY = Query("own", pattern="^(own|old|old2|new|cryptox|acomb)$")
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 
 _indexes_ready = False
@@ -441,6 +444,64 @@ _sync_tasks: set = set()
 
 def _sync_public(s: dict) -> dict:
     return {k: v for k, v in s.items() if k != "session_user_id"}
+
+
+@router.get("/strategy/{item_id}")
+async def get_strategy_config(item_id: str, source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
+    """The AlgoTest definition of one strategy of this set (sub-admin only), for the eye icon on the backtest page."""
+    from services import algotest_client, crypto_backtest_sync
+    cfg = _db()[CONFIG].find_one({"_id": SOURCES[source][1]}, {"items.item_id": 1}) or {}
+    if item_id not in {str(i.get("item_id")) for i in cfg.get("items", [])}:
+        raise HTTPException(status_code=404, detail="Unknown strategy")
+    user_id = crypto_backtest_sync.get_settings(source)["session_user_id"]
+    try:
+        data = await algotest_client.request(user_id, "GET", f"/strategy/{item_id}", timeout=40)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"AlgoTest: {str(exc)[:200]}")
+    if not isinstance(data, dict) or not isinstance(data.get("strategy"), dict):
+        raise HTTPException(status_code=502, detail="AlgoTest returned no strategy")
+    return {"name": data.get("name") or "", "strategy": data["strategy"]}
+
+
+@router.delete("/strategy/{item_id}")
+def delete_strategy(item_id: str, source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
+    """Delete icon: removes the strategy and its stored trades here; AlgoTest Sync takes it out of the portfolio."""
+    from services import crypto_backtest_sync
+    if not crypto_backtest_sync.delete_item(source, item_id):
+        raise HTTPException(status_code=404, detail="Unknown strategy")
+    return {"ok": True}
+
+
+class PushItem(BaseModel):
+    item_id: str
+    checked: bool = True
+    multiplier: float = 1
+    weekdays: dict[str, bool] = {}
+
+
+class PushBody(BaseModel):
+    items: list[PushItem]
+
+
+@router.post("/sync/push")
+async def push_sync(body: PushBody, source: str = SOURCE_QUERY, user: dict = Depends(_require_subadmin)) -> dict:
+    """AlgoTest Sync button: selections, qty, run days and deletions → the AlgoTest portfolio, then a normal pull sync
+    in the background (poll GET /sync)."""
+    import asyncio
+
+    from services import crypto_backtest_sync
+    if crypto_backtest_sync._run_lock.locked():
+        raise HTTPException(status_code=409, detail="A sync is already running")
+    rows = [{**i.model_dump(), "multiplier": int(i.multiplier) if float(i.multiplier).is_integer() else i.multiplier} for i in body.items]
+    try:
+        res = await crypto_backtest_sync.push_portfolio(source, rows)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"AlgoTest: {str(exc)[:200]}")
+    task = asyncio.create_task(crypto_backtest_sync.run_sync(
+        trigger=f"push by {user.get('name') or user.get('mobile') or ''}".strip(), source=source, list_only=True))
+    _sync_tasks.add(task)
+    task.add_done_callback(_sync_tasks.discard)
+    return {"started": True, **res}
 
 
 @router.get("/sync")
